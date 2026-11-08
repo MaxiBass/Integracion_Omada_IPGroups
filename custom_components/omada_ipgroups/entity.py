@@ -1,12 +1,21 @@
-"""DeviceInfo compartido: agrupa las entidades de cada grupo IP como un
-dispositivo, y las entidades globales bajo el propio controlador."""
+"""Lo común a las entidades: DeviceInfo del controlador y de cada grupo, la
+clase base de las entidades de un grupo y su alta según aparecen grupos."""
 from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+if TYPE_CHECKING:
+    from .coordinator import OmadaIPGroupsCoordinator
 
 from .const import DEFAULT_PORT, DOMAIN
 
@@ -42,3 +51,60 @@ def group_device_info(
             hass, (DOMAIN, entry.entry_id), config_entry_id=entry.entry_id
         ),
     )
+
+
+class OmadaGroupEntity(CoordinatorEntity["OmadaIPGroupsCoordinator"]):
+    """Base de las entidades de un grupo: unique_id, grupo y dispositivo.
+
+    `suffix` vacío es el sensor principal del grupo (`{entry_id}_{groupId}`);
+    los unique_id no cambian respecto a versiones anteriores (DECISIONES §3).
+    """
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: OmadaIPGroupsCoordinator,
+        entry: ConfigEntry,
+        group_id: str,
+        suffix: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self._group_id = group_id
+        self._entry = entry
+        base = f"{entry.entry_id}_{group_id}"
+        self._attr_unique_id = f"{base}_{suffix}" if suffix else base
+
+    @property
+    def _group(self) -> dict[str, Any] | None:
+        return (self.coordinator.data or {}).get(self._group_id)
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        group = self._group
+        name = group["name"] if group else self._group_id
+        return group_device_info(self.hass, self._entry, self._group_id, name)
+
+
+def async_setup_group_entities(
+    entry: ConfigEntry,
+    coordinator: OmadaIPGroupsCoordinator,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    factory: Callable[[str], Iterable[Entity]],
+) -> None:
+    """Crea las entidades de cada grupo, también de los que aparezcan luego.
+
+    Los grupos borrados no se quitan: sus entidades pasan a no disponibles y
+    el dispositivo se puede eliminar a mano (DECISIONES §4.7).
+    """
+    known_group_ids: set[str] = set()
+
+    @callback
+    def _async_sync_entities() -> None:
+        new_ids = set(coordinator.data or {}) - known_group_ids
+        if new_ids:
+            known_group_ids.update(new_ids)
+            async_add_entities(entity for group_id in new_ids for entity in factory(group_id))
+
+    _async_sync_entities()
+    entry.async_on_unload(coordinator.async_add_listener(_async_sync_entities))

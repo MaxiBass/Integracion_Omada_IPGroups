@@ -31,7 +31,8 @@ Historial de decisiones y de la revisión: [`docs/DECISIONES.md`](docs/DECISIONE
   botón «Crear grupo».
 - Servicios `omada_ipgroups.create_group`, `update_group`, `delete_group`,
   `add_ip`, `remove_ip`, `remove_ip_temporarily` y `restore_ips`, para
-  automatizaciones.
+  automatizaciones. Las IPs son IPv4 y admiten CIDR («10.0.0.0/24»); una IP
+  mal escrita se rechaza antes de llegar al controlador.
 
 Solo gestiona grupos de tipo IP; los de MAC, puertos o países se ignoran.
 
@@ -52,7 +53,17 @@ Además, en la ficha de la integración (Ajustes → Dispositivos y servicios):
 3. Instalar **Omada IP Groups** desde HACS.
 4. Reiniciar Home Assistant.
 5. Ajustes → Dispositivos y servicios → Añadir integración → **Omada IP
-   Groups**, con la IP, el puerto (443) y un usuario local del controlador.
+   Groups**, con:
+   - **Host / IP** y **Puerto** (443) del controlador, y un **usuario** local
+     con su contraseña;
+   - **Nombre del site**: el site de Omada cuyos grupos se gestionan. Si no
+     existe uno con ese nombre se usa el primero, y se guarda su nombre real;
+   - **Verificar certificado SSL**: desmarcado por defecto, porque el
+     controlador usa un certificado autofirmado. Márcalo solo si le has
+     puesto uno válido.
+
+Requiere Home Assistant 2026.9 o posterior (el icono y el enlace entre
+dispositivos usan cosas de esa versión).
 
 ## Instalación manual (sin HACS)
 
@@ -63,7 +74,7 @@ Copia `custom_components/omada_ipgroups` a
 
 ```bash
 python3 -m venv /tmp/hav
-/tmp/hav/bin/pip install homeassistant==2026.9.4
+/tmp/hav/bin/pip install homeassistant==2026.11.0
 /tmp/hav/bin/python tests/test_omada_ipgroups.py
 ```
 

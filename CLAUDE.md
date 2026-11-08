@@ -29,7 +29,8 @@ custom_components/omada_ipgroups/
   coordinator.py  sondeo de los grupos cada 120 s
   __init__.py     alta de la entrada, dispositivo del controlador, servicios
   temporal.py     IPs quitadas temporalmente: registro en disco y vuelta sola
-  entity.py       DeviceInfo del controlador y de cada grupo
+  entity.py       DeviceInfo, clase base de las entidades de un grupo y su alta
+  util.py         validación de IPs (IPv4, admite CIDR)
   sensor.py, text.py, select.py, number.py, button.py
   config_flow.py  alta, reconfigurar y volver a pedir la contraseña
   diagnostics.py  diagnóstico descargable, sin credenciales
@@ -48,6 +49,9 @@ En particular:
   Cualquier cambio parcial tiene que leer el grupo y reenviarlo completo (§1).
 - No cambiar ningún `unique_id` ni los identificadores de los dispositivos:
   son los que enlazan con las entidades que ya existen en casa (§3).
+- Todo cambio de un grupo pasa por el candado del cliente (`_write_lock`), y
+  solo se reconecta y repite con sesión caducada; un rechazo del controlador
+  no se repite, ni un POST tras un fallo de red (§11).
 
 ## Flujo para editar
 
@@ -65,7 +69,7 @@ sin editar antes en el repo.
 
 ```bash
 python3 -m venv /tmp/hav
-/tmp/hav/bin/pip install homeassistant==2026.9.4
+/tmp/hav/bin/pip install homeassistant==2026.11.0
 /tmp/hav/bin/python tests/test_omada_ipgroups.py
 ```
 

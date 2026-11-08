@@ -1,17 +1,16 @@
 """Entidad `select`: elige qué IP quitar de un grupo, listando las actuales."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.select import SelectEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import OmadaIPGroupsCoordinator
-from .entity import group_device_info
+from .entity import OmadaGroupEntity, async_setup_group_entities
+
+if TYPE_CHECKING:
+    from . import OmadaConfigEntry
 
 
 def format_ip_option(entry: dict[str, Any]) -> str:
@@ -27,52 +26,30 @@ def parse_ip_from_option(option: str) -> str:
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: OmadaConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coordinator: OmadaIPGroupsCoordinator = hass.data[DOMAIN][entry.entry_id]
-    known_group_ids: set[str] = set()
-
-    @callback
-    def _async_sync_entities() -> None:
-        current_ids = set(coordinator.data or {})
-        new_ids = current_ids - known_group_ids
-        if new_ids:
-            known_group_ids.update(new_ids)
-            async_add_entities(
-                OmadaGroupRemoveIpSelect(coordinator, entry, group_id) for group_id in new_ids
-            )
-
-    _async_sync_entities()
-    entry.async_on_unload(coordinator.async_add_listener(_async_sync_entities))
+    coordinator = entry.runtime_data
+    async_setup_group_entities(
+        entry,
+        coordinator,
+        async_add_entities,
+        lambda group_id: (OmadaGroupRemoveIpSelect(coordinator, entry, group_id, "remove_ip_select"),),
+    )
 
 
-class OmadaGroupRemoveIpSelect(CoordinatorEntity[OmadaIPGroupsCoordinator], SelectEntity):
-    _attr_has_entity_name = True
+class OmadaGroupRemoveIpSelect(OmadaGroupEntity, SelectEntity):
     _attr_icon = "mdi:ip-network-outline"
     _attr_name = "IP a quitar"
 
-    def __init__(
-        self, coordinator: OmadaIPGroupsCoordinator, entry: ConfigEntry, group_id: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_remove_ip_select"
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
         self._selected: str | None = None
-
-    @property
-    def _group(self) -> dict[str, Any] | None:
-        return (self.coordinator.data or {}).get(self._group_id)
 
     @property
     def available(self) -> bool:
         return super().available and self._group is not None
-
-    @property
-    def device_info(self):
-        group = self._group
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     @property
     def options(self) -> list[str]:

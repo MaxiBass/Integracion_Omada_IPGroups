@@ -1,8 +1,11 @@
 """Integración Omada IP Groups: gestión de grupos IP del controlador Omada local."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 import logging
+from typing import Any
 
+import aiohttp
 import voluptuous as vol
 
 from homeassistant.components import persistent_notification
@@ -11,10 +14,12 @@ from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNA
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import ConfigType
 
-from .api import OmadaApiError, OmadaAuthError, OmadaLocalClient
+from .api import REQUEST_TIMEOUT, OmadaApiError, OmadaAuthError, OmadaLocalClient
 from .coordinator import OmadaIPGroupsCoordinator
 from .const import (
     ATTR_DESCRIPTION,
@@ -38,27 +43,28 @@ from .const import (
 )
 from .entity import hub_device_info
 from .temporal import STORAGE_VERSION, TemporaryRemovals, storage_key
+from .util import ip_only, ip_with_mask
 
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = ["sensor", "text", "select", "number", "button"]
 
-SERVICES = (
-    SERVICE_CREATE_GROUP,
-    SERVICE_UPDATE_GROUP,
-    SERVICE_DELETE_GROUP,
-    SERVICE_ADD_IP,
-    SERVICE_REMOVE_IP,
-    SERVICE_REMOVE_IP_TEMPORARILY,
-    SERVICE_RESTORE_IPS,
-)
+type OmadaConfigEntry = ConfigEntry[OmadaIPGroupsCoordinator]
 
-IP_ENTRY_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_IP): cv.string,
-        vol.Optional(ATTR_MASK, default=32): vol.All(int, vol.Range(min=0, max=32)),
-        vol.Optional(ATTR_DESCRIPTION, default=""): cv.string,
-    }
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+_MASK = vol.All(vol.Coerce(int), vol.Range(min=0, max=32))
+
+# La IP admite CIDR («10.0.0.0/24»): ip_with_mask separa la máscara.
+IP_ENTRY_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required(ATTR_IP): cv.string,
+            vol.Optional(ATTR_MASK): _MASK,
+            vol.Optional(ATTR_DESCRIPTION, default=""): cv.string,
+        }
+    ),
+    ip_with_mask,
 )
 
 SERVICE_CREATE_GROUP_SCHEMA = vol.Schema(
@@ -81,26 +87,29 @@ SERVICE_UPDATE_GROUP_SCHEMA = vol.Schema(
 
 SERVICE_DELETE_GROUP_SCHEMA = vol.Schema({vol.Required(ATTR_GROUP_ID): cv.string})
 
-SERVICE_ADD_IP_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_GROUP_ID): cv.string,
-        vol.Required(ATTR_IP): cv.string,
-        vol.Optional(ATTR_MASK, default=32): vol.All(int, vol.Range(min=0, max=32)),
-        vol.Optional(ATTR_DESCRIPTION, default=""): cv.string,
-    }
+SERVICE_ADD_IP_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required(ATTR_GROUP_ID): cv.string,
+            vol.Required(ATTR_IP): cv.string,
+            vol.Optional(ATTR_MASK): _MASK,
+            vol.Optional(ATTR_DESCRIPTION, default=""): cv.string,
+        }
+    ),
+    ip_with_mask,
 )
 
 SERVICE_REMOVE_IP_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_GROUP_ID): cv.string,
-        vol.Required(ATTR_IP): cv.string,
+        vol.Required(ATTR_IP): ip_only,
     }
 )
 
 SERVICE_REMOVE_IP_TEMPORARILY_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_GROUP_ID): cv.string,
-        vol.Required(ATTR_IP): cv.string,
+        vol.Required(ATTR_IP): ip_only,
         # Sin minutos (o 0), la IP no vuelve sola: hay que llamar a restore_ips.
         vol.Optional(ATTR_MINUTES, default=0): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=MAX_TEMP_MINUTES)
@@ -111,14 +120,30 @@ SERVICE_REMOVE_IP_TEMPORARILY_SCHEMA = vol.Schema(
 SERVICE_RESTORE_IPS_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_GROUP_ID): cv.string,
-        vol.Optional(ATTR_IP): cv.string,
+        vol.Optional(ATTR_IP): ip_only,
     }
 )
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Registra los servicios una sola vez, haya o no entradas cargadas."""
+    _async_register_services(hass)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> bool:
     """Configura una entrada de Omada IP Groups."""
     data = entry.data
+
+    def session_factory() -> aiohttp.ClientSession:
+        # La sesión la cierra el cliente (al descargar o al reconectar).
+        return async_create_clientsession(
+            hass,
+            verify_ssl=data[CONF_VERIFY_SSL],
+            auto_cleanup=False,
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
+            timeout=REQUEST_TIMEOUT,
+        )
 
     client = OmadaLocalClient(
         host=data[CONF_HOST],
@@ -127,6 +152,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         password=data[CONF_PASSWORD],
         site_name=data[CONF_SITE_NAME],
         verify_ssl=data[CONF_VERIFY_SSL],
+        session_factory=session_factory,
     )
 
     try:
@@ -163,8 +189,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator.temporales = TemporaryRemovals(hass, entry, coordinator)
     await coordinator.temporales.async_load()
 
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
 
     # El dispositivo del controlador va antes que las entidades: los de cada
     # grupo lo referencian por su id de registro (ver entity.py).
@@ -173,28 +198,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    _async_register_services(hass)
-
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> bool:
     """Descarga una entrada de Omada IP Groups."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        coordinator: OmadaIPGroupsCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator = entry.runtime_data
         coordinator.temporales.async_unload()
         await coordinator.client.async_close()
-
-    if not hass.data.get(DOMAIN):
-        for service in SERVICES:
-            hass.services.async_remove(DOMAIN, service)
-
     return unload_ok
 
 
-async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def async_remove_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> None:
     """Al borrar la integración, avisa de las IPs que se quedan fuera de su grupo.
 
     Ya no habrá quien las devuelva (una entrada nueva no hereda el registro),
@@ -220,14 +237,14 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_remove_config_entry_device(
-    hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry
+    hass: HomeAssistant, entry: OmadaConfigEntry, device: dr.DeviceEntry
 ) -> bool:
     """Deja eliminar desde HA el dispositivo de un grupo que ya no existe.
 
     Al borrar un grupo, su dispositivo y sus entidades se quedan como no
     disponibles; sin esto no había forma de quitarlos.
     """
-    coordinator: OmadaIPGroupsCoordinator | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    coordinator: OmadaIPGroupsCoordinator | None = getattr(entry, "runtime_data", None)
     if coordinator is None:
         return False
     alive = {(DOMAIN, entry.entry_id)} | {
@@ -237,90 +254,77 @@ async def async_remove_config_entry_device(
 
 
 def _get_first_coordinator(hass: HomeAssistant) -> OmadaIPGroupsCoordinator:
-    """Devuelve el coordinator de la (única) entrada configurada.
+    """Devuelve el coordinator de la (única) entrada cargada.
 
     Si en el futuro se soporta más de un controlador, los servicios deberán
     aceptar un selector de config_entry; por ahora se asume uno solo.
     """
-    coordinators = list(hass.data.get(DOMAIN, {}).values())
-    if not coordinators:
-        raise HomeAssistantError("No hay ninguna entrada de Omada IP Groups configurada")
-    return coordinators[0]
+    entries = hass.config_entries.async_loaded_entries(DOMAIN)
+    if not entries:
+        raise HomeAssistantError("No hay ninguna entrada de Omada IP Groups cargada")
+    return entries[0].runtime_data
+
+
+def _client_service(
+    action: Callable[[OmadaIPGroupsCoordinator, dict[str, Any]], Awaitable[Any]], error: str
+) -> Callable[[ServiceCall], Awaitable[None]]:
+    """Manejador de servicio: hace la acción, traduce el error y refresca."""
+
+    async def handler(call: ServiceCall) -> None:
+        coordinator = _get_first_coordinator(call.hass)
+        try:
+            await action(coordinator, dict(call.data))
+        except OmadaApiError as err:
+            raise HomeAssistantError(f"{error}: {err}") from err
+        await coordinator.async_refresh()
+
+    return handler
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
-    if hass.services.has_service(DOMAIN, SERVICE_CREATE_GROUP):
-        return  # ya registrados por una entrada anterior
+    client_services = {
+        SERVICE_CREATE_GROUP: (
+            lambda c, d: c.client.async_create_ip_group(
+                name=d[ATTR_NAME], ip_list=d[ATTR_IPS], description=d.get(ATTR_DESCRIPTION, "")
+            ),
+            "Error creando grupo IP",
+            SERVICE_CREATE_GROUP_SCHEMA,
+        ),
+        SERVICE_UPDATE_GROUP: (
+            lambda c, d: c.client.async_update_ip_group(
+                group_id=d[ATTR_GROUP_ID],
+                name=d[ATTR_NAME],
+                ip_list=d[ATTR_IPS],
+                description=d.get(ATTR_DESCRIPTION),
+            ),
+            "Error actualizando grupo IP",
+            SERVICE_UPDATE_GROUP_SCHEMA,
+        ),
+        SERVICE_DELETE_GROUP: (
+            lambda c, d: c.client.async_delete_ip_group(d[ATTR_GROUP_ID]),
+            "Error borrando grupo IP",
+            SERVICE_DELETE_GROUP_SCHEMA,
+        ),
+        SERVICE_ADD_IP: (
+            lambda c, d: c.client.async_add_ip(
+                group_id=d[ATTR_GROUP_ID],
+                ip=d[ATTR_IP],
+                mask=d[ATTR_MASK],
+                description=d.get(ATTR_DESCRIPTION, ""),
+            ),
+            "Error añadiendo IP al grupo",
+            SERVICE_ADD_IP_SCHEMA,
+        ),
+        SERVICE_REMOVE_IP: (
+            lambda c, d: c.client.async_remove_ip(group_id=d[ATTR_GROUP_ID], ip=d[ATTR_IP]),
+            "Error quitando IP del grupo",
+            SERVICE_REMOVE_IP_SCHEMA,
+        ),
+    }
+    for service, (action, error, schema) in client_services.items():
+        hass.services.async_register(DOMAIN, service, _client_service(action, error), schema=schema)
 
-    async def handle_create_group(call: ServiceCall) -> None:
-        coordinator = _get_first_coordinator(hass)
-        try:
-            await coordinator.client.async_create_ip_group(
-                name=call.data[ATTR_NAME],
-                ip_list=call.data[ATTR_IPS],
-                description=call.data.get(ATTR_DESCRIPTION, ""),
-            )
-        except OmadaApiError as err:
-            raise HomeAssistantError(f"Error creando grupo IP: {err}") from err
-        await coordinator.async_refresh()
-
-    async def handle_update_group(call: ServiceCall) -> None:
-        coordinator = _get_first_coordinator(hass)
-        try:
-            await coordinator.client.async_update_ip_group(
-                group_id=call.data[ATTR_GROUP_ID],
-                name=call.data[ATTR_NAME],
-                ip_list=call.data[ATTR_IPS],
-                description=call.data.get(ATTR_DESCRIPTION),
-            )
-        except OmadaApiError as err:
-            raise HomeAssistantError(f"Error actualizando grupo IP: {err}") from err
-        await coordinator.async_refresh()
-
-    async def handle_delete_group(call: ServiceCall) -> None:
-        coordinator = _get_first_coordinator(hass)
-        try:
-            await coordinator.client.async_delete_ip_group(call.data[ATTR_GROUP_ID])
-        except OmadaApiError as err:
-            raise HomeAssistantError(f"Error borrando grupo IP: {err}") from err
-        await coordinator.async_refresh()
-
-    async def handle_add_ip(call: ServiceCall) -> None:
-        coordinator = _get_first_coordinator(hass)
-        try:
-            await coordinator.client.async_add_ip(
-                group_id=call.data[ATTR_GROUP_ID],
-                ip=call.data[ATTR_IP],
-                mask=call.data.get(ATTR_MASK, 32),
-                description=call.data.get(ATTR_DESCRIPTION, ""),
-            )
-        except OmadaApiError as err:
-            raise HomeAssistantError(f"Error añadiendo IP al grupo: {err}") from err
-        await coordinator.async_refresh()
-
-    async def handle_remove_ip(call: ServiceCall) -> None:
-        coordinator = _get_first_coordinator(hass)
-        try:
-            await coordinator.client.async_remove_ip(
-                group_id=call.data[ATTR_GROUP_ID],
-                ip=call.data[ATTR_IP],
-            )
-        except OmadaApiError as err:
-            raise HomeAssistantError(f"Error quitando IP del grupo: {err}") from err
-        await coordinator.async_refresh()
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_CREATE_GROUP, handle_create_group, schema=SERVICE_CREATE_GROUP_SCHEMA
-    )
-    hass.services.async_register(
-        DOMAIN, SERVICE_UPDATE_GROUP, handle_update_group, schema=SERVICE_UPDATE_GROUP_SCHEMA
-    )
-    hass.services.async_register(
-        DOMAIN, SERVICE_DELETE_GROUP, handle_delete_group, schema=SERVICE_DELETE_GROUP_SCHEMA
-    )
-    hass.services.async_register(
-        DOMAIN, SERVICE_ADD_IP, handle_add_ip, schema=SERVICE_ADD_IP_SCHEMA
-    )
+    # Estos dos ya dan HomeAssistantError claros (temporal.py).
     async def handle_remove_ip_temporarily(call: ServiceCall) -> None:
         coordinator = _get_first_coordinator(hass)
         await coordinator.temporales.async_remove(
@@ -334,9 +338,6 @@ def _async_register_services(hass: HomeAssistant) -> None:
             call.data[ATTR_GROUP_ID], call.data.get(ATTR_IP)
         )
 
-    hass.services.async_register(
-        DOMAIN, SERVICE_REMOVE_IP, handle_remove_ip, schema=SERVICE_REMOVE_IP_SCHEMA
-    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_REMOVE_IP_TEMPORARILY,

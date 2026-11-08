@@ -44,5 +44,125 @@
       "reconfigure_successful": "Connection updated. The integration has been reloaded.",
       "reauth_successful": "Login updated. The integration has been reloaded."
     }
+  },
+  "services": {
+    "create_group": {
+      "name": "Create IP group",
+      "description": "Creates a new IP group on the Omada controller.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Group name."
+        },
+        "ips": {
+          "name": "IPs",
+          "description": "IPs to include. Each item accepts ip (also as CIDR, \"10.0.0.0/24\"), mask (optional, 32 by default) and description (optional)."
+        },
+        "description": {
+          "name": "Description",
+          "description": "Optional group description."
+        }
+      }
+    },
+    "update_group": {
+      "name": "Update IP group",
+      "description": "Replaces the name and the whole IP list of an existing group.",
+      "fields": {
+        "group_id": {
+          "name": "Group ID",
+          "description": "Group identifier (group_id attribute of the sensor)."
+        },
+        "name": {
+          "name": "Name",
+          "description": "New group name."
+        },
+        "ips": {
+          "name": "IPs",
+          "description": "Full list of IPs the group will have after the update."
+        },
+        "description": {
+          "name": "Description",
+          "description": "New group description. If omitted, the current one is kept."
+        }
+      }
+    },
+    "delete_group": {
+      "name": "Delete IP group",
+      "description": "Deletes an IP group from the Omada controller.",
+      "fields": {
+        "group_id": {
+          "name": "Group ID",
+          "description": "Identifier of the group to delete."
+        }
+      }
+    },
+    "add_ip": {
+      "name": "Add IP to group",
+      "description": "Adds an IP to an existing IP group without touching the other entries.",
+      "fields": {
+        "group_id": {
+          "name": "Group ID",
+          "description": "Group identifier."
+        },
+        "ip": {
+          "name": "IP",
+          "description": "IPv4 address to add. Accepts CIDR (\"10.0.0.0/24\"), in which case the mask is not needed."
+        },
+        "mask": {
+          "name": "Mask",
+          "description": "Network mask (32 by default, a single host)."
+        },
+        "description": {
+          "name": "Description",
+          "description": "Description of this IP entry."
+        }
+      }
+    },
+    "remove_ip": {
+      "name": "Remove IP from group",
+      "description": "Removes an IP from an existing IP group.",
+      "fields": {
+        "group_id": {
+          "name": "Group ID",
+          "description": "Group identifier."
+        },
+        "ip": {
+          "name": "IP",
+          "description": "IP address to remove."
+        }
+      }
+    },
+    "remove_ip_temporarily": {
+      "name": "Remove IP temporarily",
+      "description": "Removes an IP from a group and keeps it (with its mask and description) to add it back later, e.g. to give a device in a blocking group Internet access for a while. Survives HA restarts.",
+      "fields": {
+        "group_id": {
+          "name": "Group ID",
+          "description": "Group identifier (group_id attribute of the sensor)."
+        },
+        "ip": {
+          "name": "IP",
+          "description": "IP address to remove temporarily."
+        },
+        "minutes": {
+          "name": "Minutes",
+          "description": "After this time the IP goes back to the group by itself. If omitted (or 0), it stays out until \"Add IPs back\" is called."
+        }
+      }
+    },
+    "restore_ips": {
+      "name": "Add IPs back",
+      "description": "Puts the temporarily removed IPs back into their group.",
+      "fields": {
+        "group_id": {
+          "name": "Group ID",
+          "description": "Group identifier."
+        },
+        "ip": {
+          "name": "IP",
+          "description": "Only this IP. If omitted, all the IPs temporarily removed from the group."
+        }
+      }
+    }
   }
 }

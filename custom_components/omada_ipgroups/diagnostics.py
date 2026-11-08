@@ -9,7 +9,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
 from .coordinator import OmadaIPGroupsCoordinator
 
 TO_REDACT = {CONF_PASSWORD, CONF_USERNAME}
@@ -18,7 +17,7 @@ TO_REDACT = {CONF_PASSWORD, CONF_USERNAME}
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
-    coordinator: OmadaIPGroupsCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: OmadaIPGroupsCoordinator = entry.runtime_data
     groups = coordinator.data or {}
     return {
         "entry": async_redact_data(entry.as_dict(), TO_REDACT),

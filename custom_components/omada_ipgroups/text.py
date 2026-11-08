@@ -5,50 +5,47 @@ Global (bajo el propio controlador): "Nombre del nuevo grupo".
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
 from homeassistant.components.text import TextEntity, TextMode
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
 from .coordinator import OmadaIPGroupsCoordinator
-from .entity import group_device_info, hub_device_info
+from .entity import OmadaGroupEntity, async_setup_group_entities, hub_device_info
+
+if TYPE_CHECKING:
+    from . import OmadaConfigEntry
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: OmadaConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coordinator: OmadaIPGroupsCoordinator = hass.data[DOMAIN][entry.entry_id]
-    known_group_ids: set[str] = set()
+    coordinator = entry.runtime_data
 
     # Entidad global: nombre para el próximo grupo a crear.
     async_add_entities([OmadaNewGroupNameText(entry)])
 
-    @callback
-    def _async_sync_entities() -> None:
-        current_ids = set(coordinator.data or {})
-        new_ids = current_ids - known_group_ids
-        if new_ids:
-            known_group_ids.update(new_ids)
-            entities: list[TextEntity] = []
-            for group_id in new_ids:
-                entities.append(OmadaGroupNewIpText(coordinator, entry, group_id))
-                entities.append(OmadaGroupNewIpDescriptionText(coordinator, entry, group_id))
-            async_add_entities(entities)
-
-    _async_sync_entities()
-    entry.async_on_unload(coordinator.async_add_listener(_async_sync_entities))
+    async_setup_group_entities(
+        entry,
+        coordinator,
+        async_add_entities,
+        lambda group_id: (
+            OmadaGroupNewIpText(coordinator, entry, group_id),
+            OmadaGroupNewIpDescriptionText(coordinator, entry, group_id),
+        ),
+    )
 
 
-class _OmadaGroupTextBase(CoordinatorEntity[OmadaIPGroupsCoordinator], TextEntity):
+class _OmadaGroupTextBase(OmadaGroupEntity, TextEntity):
     """Campo de texto simple en memoria, ligado a un grupo IP concreto."""
 
-    _attr_has_entity_name = True
     _attr_mode = TextMode.TEXT
     _attr_native_max = 100
+    _attr_native_value = ""
 
     def __init__(
         self,
@@ -59,27 +56,13 @@ class _OmadaGroupTextBase(CoordinatorEntity[OmadaIPGroupsCoordinator], TextEntit
         name: str,
         icon: str,
     ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_{suffix}"
+        super().__init__(coordinator, entry, group_id, suffix)
         self._attr_name = name
         self._attr_icon = icon
-        self._attr_native_value = ""
-
-    @property
-    def _group(self) -> dict[str, Any] | None:
-        return (self.coordinator.data or {}).get(self._group_id)
 
     @property
     def available(self) -> bool:
         return super().available and self._group is not None
-
-    @property
-    def device_info(self):
-        group = self._group
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     async def async_set_value(self, value: str) -> None:
         self._attr_native_value = value
@@ -111,10 +94,7 @@ class OmadaNewGroupNameText(TextEntity):
         self._entry = entry
         self._attr_unique_id = f"{entry.entry_id}_new_group_name"
         self._attr_native_value = ""
-
-    @property
-    def device_info(self):
-        return hub_device_info(self._entry)
+        self._attr_device_info = hub_device_info(entry)
 
     async def async_set_value(self, value: str) -> None:
         self._attr_native_value = value

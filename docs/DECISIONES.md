@@ -30,9 +30,12 @@ Lo que no es evidente y costó descubrir (detalle en el docstring de `api.py`):
 - El certificado es autofirmado: la verificación SSL va desactivada por
   defecto.
 
-Si una petición falla (red, sesión caducada, controlador reiniciado), el
-cliente rehace sesión y login y la repite una vez; si vuelve a fallar, da
-error. Así se recupera solo sin recargar la integración.
+Si la sesión caducó (o el controlador se reinició), el cliente rehace
+sesión y login y repite la petición una vez; si vuelve a fallar, da error.
+Así se recupera solo sin recargar la integración. Hasta la v0.3.2 lo hacía
+con **cualquier** fallo, también con los rechazos normales del controlador y
+repitiendo escrituras tras un fallo de red; desde la v0.4.0 solo en los
+casos de §11.
 
 ## 2. Por qué entidades `text` / `select` / `button`
 
@@ -317,3 +320,118 @@ verse y el desplegable podía seguir mostrando una IP ya quitada.
 Con HA 2026.9 y el Python 3.14.7 del venv, el intérprete da un segfault
 al cerrarse si hay una entrada de configuración cargada (pasa igual en
 `Integracion_Matriculas`). Por eso la prueba termina con `os._exit`.
+
+Desde noviembre de 2026 se prueban con `homeassistant==2026.11.0` (el de
+casa). Si falta Home Assistant en el venv, la prueba **falla** (antes se
+saltaba y decía «Todo OK»).
+
+La integración crea su sesión HTTP con `async_create_clientsession` de HA,
+que necesita el componente `network`; el HA mínimo de las pruebas no lo
+carga, así que ahí se sustituye por una sesión de aiohttp con los mismos
+parámetros (y se comprueba que lleva la cookie «unsafe»).
+
+## 11. Revisión de noviembre de 2026 (v0.4.0)
+
+Revisión de las siete integraciones del 08/11/2026. Lo de esta:
+
+### 11.1. Dos cambios a la vez se pisaban (crítico)
+
+Añadir o quitar una IP es leer el grupo, cambiar la lista y mandarla entera
+con el PATCH (§1). Sin nada que lo ordenara, dos operaciones a la vez leían
+el mismo grupo y el último PATCH borraba lo que había hecho el otro. Podía
+pasar con dos IPs quitadas temporalmente que vencen a la vez (sobre todo
+tras un reinicio largo, porque las dos vuelven nada más arrancar) o con dos
+servicios lanzados juntos. Y en `temporal.py` el apunte se borraba igual, así
+que la IP perdida se quedaba **fuera del grupo para siempre**: con el grupo
+que corta Internet, un dispositivo con Internet sin que nadie lo sepa.
+
+Arreglo:
+
+- El cliente tiene un `asyncio.Lock` (`_write_lock`) para todas las
+  escrituras: crear, cambiar, borrar, añadir y quitar. Cubre la lectura y el
+  PATCH juntos.
+- Otro candado (`_session_lock`) para la reconexión, con un contador de
+  sesiones: si tres peticiones encuentran la sesión caducada a la vez, se
+  reconecta una vez y las otras dos solo repiten. Antes cada una reconectaba
+  y cerraba la sesión de las demás. Son dos candados y no uno porque una
+  escritura (con el primero cogido) puede necesitar reconectar.
+- Al devolver una IP, el apunte solo se borra si después **consta** en el
+  grupo (se vuelve a leer). Si no, se reintenta cada minuto como cuando el
+  controlador no responde.
+- Cualquier error al devolverla, no solo los del controlador, se registra
+  (con traza si es inesperado) y se vuelve a programar. Antes, un error raro
+  dejaba la IP fuera sin más reintentos hasta reiniciar.
+- Un `restore_at` ilegible en el fichero ya no impide cargar la integración:
+  se avisa en el registro y la IP se devuelve en ese momento (lo prudente si
+  el grupo bloquea Internet). No se olvida la IP.
+
+Las pruebas lanzan dos temporizadores vencidos y tres servicios a la vez con
+un controlador lento; sin los candados, fallan (comprobado quitándolos).
+
+### 11.2. Cuándo se reconecta y se repite (crítico)
+
+Antes, cualquier `errorCode` distinto de 0 hacía reconectar y repetir, y
+cualquier fallo de red repetía la petición. Problemas:
+
+- Un rechazo normal (grupo usado por una regla ACL, nombre repetido, IP no
+  válida) costaba un login más y salía igual de rechazado.
+- Tras un fallo de red no se sabe si el controlador aplicó la petición: un
+  POST de «crear grupo» repetido podía crear **dos grupos**.
+
+Ahora:
+
+- **Sesión caducada → reconecta y repite una vez**: `errorCode` -1200 («You
+  have been logged out of the controller»), una respuesta HTML con 200 (la
+  página de login, como la detecta `tplink-omada-client`, la librería de la
+  integración oficial de Omada), o un HTTP 401/403.
+- **Fallo de red → reconecta y repite solo GET y PATCH**. El PATCH manda el
+  grupo entero, así que repetirlo deja lo mismo. POST y DELETE no se repiten
+  (un DELETE repetido daría «no existe» aunque el primero hubiera borrado).
+- **Cualquier otro `errorCode` → error al momento**, con el mensaje del
+  controlador.
+- **Login**: solo -30109 (usuario o contraseña incorrectos, el mismo código
+  que usa `tplink-omada-client`) es `OmadaAuthError`, que al arrancar pide
+  la contraseña otra vez. Cualquier otro rechazo del login (controlador
+  arrancando...) es error de conexión y HA reintenta solo.
+- Las respuestas se validan: si no es un dict con `errorCode`, si una
+  lectura viene sin `result` o la lista de grupos no es una lista, es
+  `OmadaApiError` con un trozo de la respuesta, no un `KeyError`. Las
+  escrituras pueden venir sin `result` (no se ha visto qué devuelve el
+  controlador de casa), así que ahí no se exige.
+
+No se ha visto en casa un -1200 de verdad: el código sale de foros de
+TP-Link. Si alguna vez la integración deja de recuperarse sola tras
+reiniciar el controlador, mirar en el registro qué `errorCode` da y añadirlo
+a `SESSION_ERROR_CODES` en `api.py`.
+
+### 11.3. Validación y menores
+
+- Las IPs de servicios y del campo «IP a añadir» se validan (IPv4) antes de
+  llegar al controlador. Admiten CIDR: «10.0.0.0/24» se guarda como IP
+  10.0.0.0 y máscara 24. Si se da CIDR y `mask` y no coinciden, error.
+  `mask` admite texto («24»), como manda la interfaz de servicios.
+- El puerto del formulario se valida (1-65535).
+- Los servicios se registran en `async_setup` (una vez, aunque no haya
+  entradas cargadas: dan un error claro) y la entrada guarda el coordinator
+  en `entry.runtime_data` en vez de `hass.data`.
+- La sesión HTTP la crea HA (`async_create_clientsession`, con la cookie
+  «unsafe» y el límite de 30 s); la cierra el cliente al descargar o
+  reconectar.
+- Clase base `OmadaGroupEntity` y alta común de entidades en `entity.py`
+  (antes, el mismo `device_info` en 9 clases y el mismo alta en 5 ficheros).
+  Los `unique_id` no cambian; las pruebas comprueban que tras recargar
+  siguen las mismas entidades.
+- El sensor principal de cada grupo ya no es de diagnóstico: es la entidad
+  principal de su dispositivo y quedaba escondida.
+- Los servicios tienen nombre y descripción en `strings.json` y en las
+  traducciones (antes solo en `services.yaml`, así que en inglés salían en
+  español).
+- `hacs.json` pide HA 2026.9.0 o posterior.
+
+Se dejó como estaba:
+
+- **El token sigue yendo también en la URL** (`?token=`), además de la
+  cabecera `Csrf-Token`. La librería de la integración oficial lo manda solo
+  en la cabecera, pero no se ha probado con el controlador de casa y, si no
+  lo aceptara, la integración dejaría de funcionar entera. Probarlo un día a
+  mano antes de quitarlo.

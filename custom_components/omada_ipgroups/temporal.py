@@ -128,16 +128,24 @@ class TemporaryRemovals:
 
     async def _async_restore_one(self, group_id: str, ip: str) -> None:
         record = self._data[group_id][ip]
+        client = self._coordinator.client
         try:
             # async_add_ip no duplica: si alguien la volvió a añadir a mano,
             # no hace nada y aquí solo se borra el apunte.
-            await self._coordinator.client.async_add_ip(
+            await client.async_add_ip(
                 group_id, ip, mask=record["mask"], description=record["description"]
             )
+            # El apunte solo se borra si la IP consta de verdad en el grupo:
+            # si no, se perdería para siempre (lo que pasaba cuando dos
+            # cambios a la vez se pisaban).
+            group = await client.async_get_ip_group(group_id)
         except OmadaGroupNotFoundError:
             _LOGGER.warning(
                 "El grupo %s ya no existe: no se puede devolver la IP %s, se olvida", group_id, ip
             )
+        else:
+            if not any(e.get("ip") == ip for e in group.get("ipList") or []):
+                raise OmadaApiError(f"la IP {ip} no consta en el grupo tras añadirla")
         await self._async_forget(group_id, ip)
         self._coordinator.async_update_listeners()
         await self._coordinator.async_refresh()
@@ -145,10 +153,23 @@ class TemporaryRemovals:
     @callback
     def _schedule(self, group_id: str, ip: str) -> None:
         self._cancel(group_id, ip)
-        restore_at = self._data[group_id][ip].get("restore_at")
+        record = self._data[group_id][ip]
+        restore_at = record.get("restore_at")
         if not restore_at:
             return
-        when = dt_util.parse_datetime(restore_at)
+        try:
+            when = dt_util.parse_datetime(restore_at)
+        except ValueError:
+            when = None
+        if when is None or when.tzinfo is None:
+            # Fichero tocado a mano o roto: no debe impedir cargar la
+            # integración. Se descarta la hora (no la IP) y se devuelve ya,
+            # que es lo prudente si el grupo bloquea Internet.
+            _LOGGER.warning(
+                "Hora de vuelta no válida para la IP %s (%r): se devuelve ya", ip, restore_at
+            )
+            when = dt_util.utcnow()
+            record["restore_at"] = when.isoformat()
         # Si ya pasó (HA estaba apagado), se dispara enseguida.
         self._timers[(group_id, ip)] = async_track_point_in_utc_time(
             self._hass, partial(self._async_expired, group_id, ip), when
@@ -160,16 +181,24 @@ class TemporaryRemovals:
             return
         try:
             await self._async_restore_one(group_id, ip)
-        except OmadaApiError as err:
-            _LOGGER.warning(
-                "No se pudo devolver la IP %s a su grupo (%s); se reintenta en %s s",
-                ip,
-                err,
-                RETRY_DELAY,
-            )
-            self._timers[(group_id, ip)] = async_call_later(
-                self._hass, RETRY_DELAY, partial(self._async_expired, group_id, ip)
-            )
+        except Exception as err:  # noqa: BLE001 - nunca perder el reintento
+            if isinstance(err, OmadaApiError):
+                _LOGGER.warning(
+                    "No se pudo devolver la IP %s a su grupo (%s); se reintenta en %s s",
+                    ip,
+                    err,
+                    RETRY_DELAY,
+                )
+            else:
+                _LOGGER.exception(
+                    "Error inesperado devolviendo la IP %s a su grupo; se reintenta en %s s",
+                    ip,
+                    RETRY_DELAY,
+                )
+            if ip in self._data.get(group_id, {}):
+                self._timers[(group_id, ip)] = async_call_later(
+                    self._hass, RETRY_DELAY, partial(self._async_expired, group_id, ip)
+                )
         else:
             _LOGGER.info("IP %s devuelta a su grupo al acabar el tiempo", ip)
 

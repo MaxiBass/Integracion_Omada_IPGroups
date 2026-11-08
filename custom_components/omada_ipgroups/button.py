@@ -3,46 +3,47 @@
 externos)."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import OmadaApiError
 from .const import DEFAULT_TEMP_MINUTES, DOMAIN
 from .coordinator import OmadaIPGroupsCoordinator
-from .entity import group_device_info, hub_device_info
+from .entity import OmadaGroupEntity, async_setup_group_entities, hub_device_info
 from .select import parse_ip_from_option
+from .util import parse_ipv4
+
+if TYPE_CHECKING:
+    from . import OmadaConfigEntry
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: OmadaConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coordinator: OmadaIPGroupsCoordinator = hass.data[DOMAIN][entry.entry_id]
-    known_group_ids: set[str] = set()
+    coordinator = entry.runtime_data
 
     async_add_entities([OmadaCreateGroupButton(entry, coordinator)])
 
-    @callback
-    def _async_sync_entities() -> None:
-        current_ids = set(coordinator.data or {})
-        new_ids = current_ids - known_group_ids
-        if new_ids:
-            known_group_ids.update(new_ids)
-            entities: list[ButtonEntity] = []
-            for group_id in new_ids:
-                entities.append(OmadaAddIpButton(coordinator, entry, group_id))
-                entities.append(OmadaRemoveIpButton(coordinator, entry, group_id))
-                entities.append(OmadaTempRemoveIpButton(coordinator, entry, group_id))
-                entities.append(OmadaRestoreIpsButton(coordinator, entry, group_id))
-                entities.append(OmadaDeleteGroupButton(coordinator, entry, group_id))
-            async_add_entities(entities)
-
-    _async_sync_entities()
-    entry.async_on_unload(coordinator.async_add_listener(_async_sync_entities))
+    async_setup_group_entities(
+        entry,
+        coordinator,
+        async_add_entities,
+        lambda group_id: (
+            OmadaAddIpButton(coordinator, entry, group_id, "add_ip_button"),
+            OmadaRemoveIpButton(coordinator, entry, group_id, "remove_ip_button"),
+            OmadaTempRemoveIpButton(coordinator, entry, group_id, "temp_remove_button"),
+            OmadaRestoreIpsButton(coordinator, entry, group_id, "restore_button"),
+            OmadaDeleteGroupButton(coordinator, entry, group_id, "delete_group_button"),
+        ),
+    )
 
 
 def _read_state(hass: HomeAssistant, domain: str, unique_id: str) -> str | None:
@@ -70,39 +71,29 @@ async def _clear_text(hass: HomeAssistant, unique_id: str) -> None:
         )
 
 
-class OmadaAddIpButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEntity):
-    _attr_has_entity_name = True
+class OmadaAddIpButton(OmadaGroupEntity, ButtonEntity):
     _attr_icon = "mdi:plus-network"
     _attr_name = "Añadir IP"
-
-    def __init__(
-        self, coordinator: OmadaIPGroupsCoordinator, entry: ConfigEntry, group_id: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_add_ip_button"
-
-    @property
-    def device_info(self):
-        group = (self.coordinator.data or {}).get(self._group_id)
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     async def async_press(self) -> None:
         ip_unique = f"{self._entry.entry_id}_{self._group_id}_new_ip"
         desc_unique = f"{self._entry.entry_id}_{self._group_id}_new_ip_desc"
-        ip = _read_state(self.hass, "text", ip_unique)
+        text = _read_state(self.hass, "text", ip_unique)
         description = _read_state(self.hass, "text", desc_unique) or ""
 
-        if not ip:
+        if not text:
             raise HomeAssistantError(
                 "Escribe primero una IP en el campo 'IP a añadir' de este grupo"
             )
+        # Se admite CIDR («10.0.0.0/24»); sin máscara, un solo equipo (/32).
+        try:
+            ip, mask = parse_ipv4(text)
+        except ValueError as err:
+            raise ServiceValidationError(f"«{text}» no es una IP válida") from err
 
         try:
             await self.coordinator.client.async_add_ip(
-                self._group_id, ip, mask=32, description=description
+                self._group_id, ip, mask=mask if mask is not None else 32, description=description
             )
         except OmadaApiError as err:
             raise HomeAssistantError(f"Error añadiendo la IP: {err}") from err
@@ -112,24 +103,9 @@ class OmadaAddIpButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEntity
         await self.coordinator.async_refresh()
 
 
-class OmadaRemoveIpButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEntity):
-    _attr_has_entity_name = True
+class OmadaRemoveIpButton(OmadaGroupEntity, ButtonEntity):
     _attr_icon = "mdi:minus-network"
     _attr_name = "Quitar IP seleccionada"
-
-    def __init__(
-        self, coordinator: OmadaIPGroupsCoordinator, entry: ConfigEntry, group_id: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_remove_ip_button"
-
-    @property
-    def device_info(self):
-        group = (self.coordinator.data or {}).get(self._group_id)
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     async def async_press(self) -> None:
         ip = _selected_ip(self.hass, self._entry, self._group_id)
@@ -140,26 +116,11 @@ class OmadaRemoveIpButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEnt
         await self.coordinator.async_refresh()
 
 
-class OmadaTempRemoveIpButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEntity):
+class OmadaTempRemoveIpButton(OmadaGroupEntity, ButtonEntity):
     """Quita la IP del desplegable «IP a quitar» y la guarda para devolverla."""
 
-    _attr_has_entity_name = True
     _attr_icon = "mdi:timer-minus-outline"
     _attr_name = "Quitar temporalmente"
-
-    def __init__(
-        self, coordinator: OmadaIPGroupsCoordinator, entry: ConfigEntry, group_id: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_temp_remove_button"
-
-    @property
-    def device_info(self):
-        group = (self.coordinator.data or {}).get(self._group_id)
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     async def async_press(self) -> None:
         ip = _selected_ip(self.hass, self._entry, self._group_id)
@@ -173,49 +134,19 @@ class OmadaTempRemoveIpButton(CoordinatorEntity[OmadaIPGroupsCoordinator], Butto
         await self.coordinator.async_refresh()
 
 
-class OmadaRestoreIpsButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEntity):
+class OmadaRestoreIpsButton(OmadaGroupEntity, ButtonEntity):
     """Devuelve al grupo todas las IPs quitadas temporalmente de él."""
 
-    _attr_has_entity_name = True
     _attr_icon = "mdi:restore"
     _attr_name = "Volver a añadir"
-
-    def __init__(
-        self, coordinator: OmadaIPGroupsCoordinator, entry: ConfigEntry, group_id: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_restore_button"
-
-    @property
-    def device_info(self):
-        group = (self.coordinator.data or {}).get(self._group_id)
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     async def async_press(self) -> None:
         await self.coordinator.temporales.async_restore(self._group_id)
 
 
-class OmadaDeleteGroupButton(CoordinatorEntity[OmadaIPGroupsCoordinator], ButtonEntity):
-    _attr_has_entity_name = True
+class OmadaDeleteGroupButton(OmadaGroupEntity, ButtonEntity):
     _attr_icon = "mdi:folder-remove"
     _attr_name = "Borrar este grupo"
-
-    def __init__(
-        self, coordinator: OmadaIPGroupsCoordinator, entry: ConfigEntry, group_id: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._group_id = group_id
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_{group_id}_delete_group_button"
-
-    @property
-    def device_info(self):
-        group = (self.coordinator.data or {}).get(self._group_id)
-        name = group["name"] if group else self._group_id
-        return group_device_info(self.hass, self._entry, self._group_id, name)
 
     async def async_press(self) -> None:
         try:
@@ -234,10 +165,7 @@ class OmadaCreateGroupButton(ButtonEntity):
         self._entry = entry
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry.entry_id}_create_group_button"
-
-    @property
-    def device_info(self):
-        return hub_device_info(self._entry)
+        self._attr_device_info = hub_device_info(entry)
 
     async def async_press(self) -> None:
         name_unique = f"{self._entry.entry_id}_new_group_name"
