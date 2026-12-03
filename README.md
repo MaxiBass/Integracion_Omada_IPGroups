@@ -62,8 +62,9 @@ Además, en la ficha de la integración (Ajustes → Dispositivos y servicios):
      controlador usa un certificado autofirmado. Márcalo solo si le has
      puesto uno válido.
 
-Requiere Home Assistant 2026.9 o posterior (el icono y el enlace entre
-dispositivos usan cosas de esa versión).
+Requiere Home Assistant 2026.11 o posterior: el dispositivo del controlador
+se registra con `async_get_or_create_from_info`, que está desde 2026.11 (la
+versión mínima comprobada; en 2026.9 no existía).
 
 ## Instalación manual (sin HACS)
 
@@ -74,7 +75,7 @@ Copia `custom_components/omada_ipgroups` a
 
 ```bash
 python3 -m venv /tmp/hav
-/tmp/hav/bin/pip install homeassistant==2026.11.0
+/tmp/hav/bin/pip install homeassistant==2026.12.0
 /tmp/hav/bin/python tests/test_omada_ipgroups.py
 ```
 

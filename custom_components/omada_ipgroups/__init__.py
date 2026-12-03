@@ -192,9 +192,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> boo
     entry.runtime_data = coordinator
 
     # El dispositivo del controlador va antes que las entidades: los de cada
-    # grupo lo referencian por su id de registro (ver entity.py).
-    dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, **hub_device_info(entry)
+    # grupo lo referencian por su id de registro (ver entity.py). Se pasa el
+    # DeviceInfo tal cual: desde HA 2026.12 desempaquetarlo (**info) está
+    # obsoleto, porque es una dataclass (DECISIONES §12).
+    dr.async_get(hass).async_get_or_create_from_info(
+        config_entry_id=entry.entry_id, device_info=hub_device_info(entry)
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

@@ -321,9 +321,11 @@ Con HA 2026.9 y el Python 3.14.7 del venv, el intérprete da un segfault
 al cerrarse si hay una entrada de configuración cargada (pasa igual en
 `Integracion_Matriculas`). Por eso la prueba termina con `os._exit`.
 
-Desde noviembre de 2026 se prueban con `homeassistant==2026.11.0` (el de
-casa). Si falta Home Assistant en el venv, la prueba **falla** (antes se
-saltaba y decía «Todo OK»).
+Desde diciembre de 2026 se prueban con `homeassistant==2026.12.0` (el de
+casa) y, por compatibilidad, con `2026.11.0` (el mínimo de `hacs.json`).
+Con 2026.11 no basta: los avisos de obsoleto que trae una versión nueva solo
+salen con esa versión (§12). Si falta Home Assistant en el venv, la prueba
+**falla** (antes se saltaba y decía «Todo OK»).
 
 La integración crea su sesión HTTP con `async_create_clientsession` de HA,
 que necesita el componente `network`; el HA mínimo de las pruebas no lo
@@ -426,7 +428,7 @@ a `SESSION_ERROR_CODES` en `api.py`.
 - Los servicios tienen nombre y descripción en `strings.json` y en las
   traducciones (antes solo en `services.yaml`, así que en inglés salían en
   español).
-- `hacs.json` pide HA 2026.9.0 o posterior.
+- `hacs.json` pide HA 2026.9.0 o posterior (2026.11.0 desde la v0.4.1, §12).
 
 Se dejó como estaba:
 
@@ -435,3 +437,70 @@ Se dejó como estaba:
   en la cabecera, pero no se ha probado con el controlador de casa y, si no
   lo aceptara, la integración dejaría de funcionar entera. Probarlo un día a
   mano antes de quitarlo.
+
+## 12. DeviceInfo es una dataclass (v0.4.1, diciembre de 2026)
+
+Tras actualizar a HA 2026.12.0, el registro avisaba en cada arranque:
+
+> Detected that custom integration 'omada_ipgroups' calls
+> `DeviceInfo.keys()` or unpacks it; use `as_dict()` instead, which is
+> deprecated as device infos are dataclasses at
+> custom_components/omada_ipgroups/__init__.py, line 196 … This will stop
+> working in Home Assistant 2027.12.0
+
+Qué cambió en HA:
+
+- En 2026.9, `DeviceInfo` aún era un `TypedDict`, es decir, un diccionario
+  (2026.10 no se pudo comprobar).
+- En 2026.11 pasó a ser una dataclass que seguía aceptando las operaciones de
+  diccionario sin avisar (`_DeviceInfoMapping` en
+  `helpers/device_registry.py`). Esa versión ya trae `as_dict()` y
+  `async_get_or_create_from_info`.
+- En 2026.12 esas operaciones avisan, y en 2027.12 desaparecen: `**info`,
+  `keys()`, `items()`, `info[...]`, `get()`, `"x" in info`, comparar con un
+  dict y `update()`.
+
+**El único sitio afectado** era el alta del dispositivo del controlador en
+`async_setup_entry`, que desempaquetaba el DeviceInfo:
+`async_get_or_create(config_entry_id=…, **hub_device_info(entry))`. Se
+revisaron también todos los demás usos: el resto del código crea los
+DeviceInfo con argumentos por nombre y los devuelve en `device_info` /
+`_attr_device_info`, que HA 2026.12 consume como dataclass sin avisar. Los
+otros `**`, `.get()` e `.items()` del código son sobre diccionarios normales
+(`entry.data`, los datos de los servicios, las IPs del controlador).
+
+**Arreglo:** `async_get_or_create_from_info(config_entry_id=…,
+device_info=hub_device_info(entry))`. Es el método de HA para registrar un
+dispositivo desde un DeviceInfo, el mismo que usa HA para las entidades y
+que usan unas 60 integraciones oficiales (58 en 2026.12.0, con 72 llamadas) (p. ej. `netgear` y `freebox`, que
+también registran el router antes que sus dispositivos hijos). Se descartó
+`**hub_device_info(entry).as_dict()`, que también funciona sin avisar, pero
+no lo usa ninguna integración oficial.
+
+**Requisito mínimo: HA 2026.11.** Ese método no existe en 2026.9, cuando
+`DeviceInfo` aún era un diccionario, y 2026.10 no se pudo comprobar, así que
+`hacs.json` pasa a pedir 2026.11.0 en vez de mantener un camino alternativo
+sin probar. En casa corre 2026.12.0.
+
+Cuidado para el futuro: `as_dict()` incluye los campos puestos a `None`, que
+**borran** ese dato en el registro; un campo que no se quiera tocar no se
+pasa. `dataclasses.asdict()` no sirve: devuelve todos los campos, con el
+centinela `Undefined` en los que no se pusieron.
+
+**Pruebas:** con la v0.4.0 y HA 2026.12.0 fallaban 3 comprobaciones, todas
+con el aviso de casa. Con 2026.11.0 pasaban, porque esa versión aún no
+avisa. Comprobaciones nuevas:
+
+- «no trata DeviceInfo como un diccionario», justo tras el alta;
+- que el controlador conserva nombre, fabricante y modelo con el método
+  nuevo;
+- un barrido final de avisos de obsoleto de todo el recorrido. HA solo avisa
+  la primera vez de cada línea, y antes solo se miraba tras el alta.
+
+Con la v0.4.1, 111 comprobaciones OK en 2026.12.0 y en 2026.11.0.
+
+En el HA real el aviso sale **una sola vez por arranque**: recargar la
+integración no lo repite. Para comprobar que ha desaparecido hay que
+reiniciar HA tras instalar la versión nueva y buscar «omada_ipgroups» en el
+registro.
+

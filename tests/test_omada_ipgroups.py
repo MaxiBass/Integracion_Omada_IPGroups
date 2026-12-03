@@ -499,6 +499,10 @@ async def _recorrido(directorio: Path) -> None:
         comprobar(not via, f"sin aviso de `via_device` obsoleto ({len(via)} avisos)")
         obsoletos = registros.con("omada_ipgroups", "deprecated")
         comprobar(not obsoletos, f"ningún otro aviso de obsoleto {obsoletos or ''}")
+        # HA 2026.12: DeviceInfo es una dataclass y tratarlo como diccionario
+        # (**info, keys(), info[...]) avisa y deja de funcionar en 2027.12.
+        como_dict = registros.con("omada_ipgroups", "DeviceInfo")
+        comprobar(not como_dict, f"no trata DeviceInfo como un diccionario {como_dict or ''}")
 
         registro = dr.async_get(hass)
         dispositivos = dr.async_entries_for_config_entry(registro, entrada.entry_id)
@@ -510,6 +514,9 @@ async def _recorrido(directorio: Path) -> None:
                   "cada grupo cuelga del controlador (via_device_id)")
         comprobar(hub is not None and hub.configuration_url == "https://10.0.0.1",
                   f"enlace al controlador ({hub and hub.configuration_url})")
+        campos_hub = hub and (hub.name, hub.manufacturer, hub.model)
+        comprobar(campos_hub == ("Omada IP Groups (10.0.0.1)", "TP-Link Omada", "Controlador Omada (grupos IP)"),
+                  f"el controlador se registra con su nombre, fabricante y modelo {campos_hub}")
 
         sensor = hass.states.get(_entidad(hass, "sensor", f"{entrada.entry_id}_g1"))
         comprobar(sensor.attributes.get("friendly_name") == "Invitados",
@@ -908,6 +915,11 @@ async def _recorrido(directorio: Path) -> None:
                   "cambia la IP; con la contraseña vacía conserva la que había")
         comprobar(entrada.state is ConfigEntryState.LOADED and ids_antes == ids_despues,
                   "se recarga sola y conserva todas las entidades")
+        hub_nuevo = dr.async_get(hass).async_get_device_by_identifier((DOMINIO, eid), eid)
+        comprobar(hub_nuevo is not None and hub is not None and hub_nuevo.id == hub.id
+                  and hub_nuevo.name == "Omada IP Groups (10.0.0.5)"
+                  and hub_nuevo.configuration_url == "https://10.0.0.5",
+                  "el dispositivo del controlador se actualiza (nombre y enlace) sin duplicarse")
 
         # ── Recarga: nada duplicado, sin repetir el aviso del site ──
         print("\n  · recarga")
@@ -1003,6 +1015,11 @@ async def _recorrido(directorio: Path) -> None:
         comprobar("10.0.0.40" in aviso.get("message", "") and "Cámara" in aviso.get("message", ""),
                   "avisa con una notificación de las IPs que se quedan fuera")
         comprobar(not fichero_nueva.exists(), "y borra su registro")
+
+        print("\n  · avisos de obsoleto en todo el recorrido")
+        # Cualquier report_usage de HA sobre la integración, lleve o no fecha de retirada.
+        tardios = list(dict.fromkeys(registros.con("Detected that custom integration 'omada_ipgroups'")))
+        comprobar(not tardios, f"ninguno en todo el recorrido (altas, recargas, grupos nuevos y borrados) {tardios or ''}")
     finally:
         await hass.async_stop(force=True)
         logging.getLogger().removeHandler(registros)

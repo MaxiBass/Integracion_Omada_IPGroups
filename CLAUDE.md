@@ -49,6 +49,9 @@ En particular:
   Cualquier cambio parcial tiene que leer el grupo y reenviarlo completo (§1).
 - No cambiar ningún `unique_id` ni los identificadores de los dispositivos:
   son los que enlazan con las entidades que ya existen en casa (§3).
+- `DeviceInfo` es una dataclass: no tratarlo como diccionario (`**info`,
+  `info[...]`, `.get()`…). Para registrar un dispositivo,
+  `async_get_or_create_from_info(device_info=…)` (§12).
 - Todo cambio de un grupo pasa por el candado del cliente (`_write_lock`), y
   solo se reconecta y repite con sesión caducada; un rechazo del controlador
   no se repite, ni un POST tras un fallo de red (§11).
@@ -69,9 +72,13 @@ sin editar antes en el repo.
 
 ```bash
 python3 -m venv /tmp/hav
-/tmp/hav/bin/pip install homeassistant==2026.11.0
+/tmp/hav/bin/pip install homeassistant==2026.12.0
 /tmp/hav/bin/python tests/test_omada_ipgroups.py
 ```
+
+Pasarlas con la versión de casa (2026.12.0): los avisos de obsoleto nuevos
+solo salen con la versión que los trae. Por compatibilidad, también con la
+mínima de `hacs.json` (2026.11.0), en otro venv (p. ej. `/tmp/hav-2026.11`).
 
 El venv de `/tmp` lo borra a medias la limpieza de macOS; si `import
 homeassistant` falla, recrearlo con `python3 -m venv --clear /tmp/hav`.
