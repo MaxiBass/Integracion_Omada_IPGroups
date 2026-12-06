@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import OmadaApiError, OmadaLocalClient
+from .api import OmadaApiError, OmadaOpenApiClient
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ class OmadaIPGroupsCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]])
     """Mantiene en caché los grupos IP, indexados por id de grupo."""
 
     def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, client: OmadaLocalClient
+        self, hass: HomeAssistant, entry: ConfigEntry, client: OmadaOpenApiClient
     ) -> None:
         super().__init__(
             hass,

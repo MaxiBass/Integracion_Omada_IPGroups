@@ -2,41 +2,43 @@
   "config": {
     "step": {
       "user": {
-        "title": "Conectar con el controlador Omada",
-        "description": "Introduce los datos de acceso locales de tu controlador Omada (no se usa la nube de TP-Link).",
+        "title": "Conectar con el controlador Omada (Open API)",
+        "description": "Usa la Open API oficial del controlador local: crea en él una aplicación en modo Cliente con un rol que pueda modificar la configuración de red del sitio. La URL es la del controlador con el puerto 443, p. ej. https://10.0.0.2.",
         "data": {
-          "host": "Host / IP",
-          "port": "Puerto",
-          "username": "Usuario",
-          "password": "Contraseña",
-          "site_name": "Nombre del site",
+          "url": "URL del controlador",
+          "omadac_id": "ID de Omada (omadacId)",
+          "client_id": "Client ID",
+          "client_secret": "Client Secret",
+          "site_name": "Nombre del site (vacío: el único)",
           "verify_ssl": "Verificar certificado SSL"
         }
       },
       "reconfigure": {
         "title": "Cambiar la conexión con el controlador",
-        "description": "Cambia la IP, el puerto, el usuario o el site sin borrar la integración: se conservan los dispositivos y las entidades. Deja la contraseña vacía para mantener la actual.",
+        "description": "Cambia la URL, las credenciales de la Open API o el site sin borrar la integración: se conservan los dispositivos y las entidades. Deja el Client Secret vacío para mantener el actual.",
         "data": {
-          "host": "Host / IP",
-          "port": "Puerto",
-          "username": "Usuario",
-          "password": "Contraseña (vacía = la actual)",
-          "site_name": "Nombre del site",
+          "url": "URL del controlador",
+          "omadac_id": "ID de Omada (omadacId)",
+          "client_id": "Client ID",
+          "client_secret": "Client Secret (vacío = el actual)",
+          "site_name": "Nombre del site (vacío: el único)",
           "verify_ssl": "Verificar certificado SSL"
         }
       },
       "reauth_confirm": {
-        "title": "El controlador ha rechazado el acceso",
-        "description": "El controlador Omada ({host}) no acepta el usuario o la contraseña guardados. Introduce los actuales.",
+        "title": "Datos de la Open API de Omada",
+        "description": "El controlador ({url}) no acepta las credenciales guardadas, o la integración acaba de pasar a la Open API oficial. Introduce los datos de la aplicación creada en el controlador. Se conservan los dispositivos y las entidades.",
         "data": {
-          "username": "Usuario",
-          "password": "Contraseña"
+          "url": "URL del controlador",
+          "omadac_id": "ID de Omada (omadacId)",
+          "client_id": "Client ID",
+          "client_secret": "Client Secret"
         }
       }
     },
     "error": {
-      "invalid_auth": "Usuario o contraseña incorrectos.",
-      "cannot_connect": "No se pudo conectar con el controlador. Comprueba host/puerto.",
+      "invalid_auth": "El controlador no acepta el ID de Omada, el Client ID o el Client Secret.",
+      "cannot_connect": "No se pudo conectar con el controlador. Comprueba la URL (puerto 443).",
       "unknown": "Error inesperado."
     },
     "abort": {
@@ -56,11 +58,11 @@
         },
         "ips": {
           "name": "IPs",
-          "description": "Lista de IPs a incluir. Cada elemento admite ip (también en CIDR, «10.0.0.0/24»), mask (opcional, 32 por defecto) y description (opcional)."
+          "description": "Lista de IPs a incluir (al menos una: Omada no admite grupos vacíos). Cada elemento admite ip (también en CIDR, «10.0.0.0/24»), mask (opcional, 32 por defecto) y description (opcional)."
         },
         "description": {
           "name": "Descripción",
-          "description": "Descripción opcional del grupo."
+          "description": "Se ignora: en la Open API los grupos IP no tienen descripción."
         }
       }
     },
@@ -78,11 +80,11 @@
         },
         "ips": {
           "name": "IPs",
-          "description": "Lista completa de IPs que tendrá el grupo tras la actualización."
+          "description": "Lista completa de IPs que tendrá el grupo tras la actualización (al menos una)."
         },
         "description": {
           "name": "Descripción",
-          "description": "Nueva descripción del grupo. Si no se indica, se conserva la actual."
+          "description": "Se ignora: en la Open API los grupos IP no tienen descripción."
         }
       }
     },

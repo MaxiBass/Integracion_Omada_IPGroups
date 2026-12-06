@@ -1,17 +1,20 @@
 """Diagnóstico descargable (Ajustes → Dispositivos y servicios → la entrada →
-⋮ → Descargar diagnóstico). Sin usuario ni contraseña del controlador."""
+⋮ → Descargar diagnóstico). Sin las credenciales de la Open API."""
 from __future__ import annotations
 
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
+from .const import CONF_OMADAC_ID
 from .coordinator import OmadaIPGroupsCoordinator
 
-TO_REDACT = {CONF_PASSWORD, CONF_USERNAME}
+# Credenciales de la Open API y, por si quedara alguna entrada antigua, las
+# de la API interna.
+TO_REDACT = {CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_OMADAC_ID, CONF_PASSWORD, CONF_USERNAME}
 
 
 async def async_get_config_entry_diagnostics(

@@ -23,7 +23,7 @@ from homeassistant.helpers.event import async_call_later, async_track_point_in_u
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .api import OmadaApiError, OmadaGroupNotFoundError
+from .api import EMPTY_GROUP_MESSAGE, OmadaApiError, OmadaGroupNotFoundError
 from .const import DOMAIN
 
 if TYPE_CHECKING:
@@ -89,6 +89,9 @@ class TemporaryRemovals:
         entry = next((e for e in group.get("ipList") or [] if e.get("ip") == ip), None)
         if entry is None:
             raise HomeAssistantError(f"La IP {ip} no está en el grupo {group.get('name')}")
+        if len(group.get("ipList") or []) <= 1:
+            # Omada no admite grupos IP vacíos: ni se apunta ni se pide nada.
+            raise HomeAssistantError(EMPTY_GROUP_MESSAGE)
 
         now = dt_util.utcnow()
         record = {

@@ -10,7 +10,13 @@ import voluptuous as vol
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
+from homeassistant.const import (
+    CONF_CLIENT_ID,
+    CONF_CLIENT_SECRET,
+    CONF_HOST,
+    CONF_PORT,
+    CONF_URL,
+)
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -19,7 +25,13 @@ import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
-from .api import REQUEST_TIMEOUT, OmadaApiError, OmadaAuthError, OmadaLocalClient
+from .api import (
+    REQUEST_TIMEOUT,
+    OmadaApiError,
+    OmadaAuthError,
+    OmadaEmptyGroupError,
+    OmadaOpenApiClient,
+)
 from .coordinator import OmadaIPGroupsCoordinator
 from .const import (
     ATTR_DESCRIPTION,
@@ -29,6 +41,7 @@ from .const import (
     ATTR_MASK,
     ATTR_MINUTES,
     ATTR_NAME,
+    CONF_OMADAC_ID,
     CONF_SITE_NAME,
     CONF_VERIFY_SSL,
     DOMAIN,
@@ -67,10 +80,13 @@ IP_ENTRY_SCHEMA = vol.All(
     ip_with_mask,
 )
 
+# Omada no admite grupos IP vacíos (DECISIONES §13).
+_AL_MENOS_UNA_IP = vol.Length(min=1, msg="Un grupo IP necesita al menos una IP")
+
 SERVICE_CREATE_GROUP_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_NAME): cv.string,
-        vol.Required(ATTR_IPS): vol.All(cv.ensure_list, [IP_ENTRY_SCHEMA]),
+        vol.Required(ATTR_IPS): vol.All(cv.ensure_list, [IP_ENTRY_SCHEMA], _AL_MENOS_UNA_IP),
         vol.Optional(ATTR_DESCRIPTION, default=""): cv.string,
     }
 )
@@ -79,7 +95,7 @@ SERVICE_UPDATE_GROUP_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_GROUP_ID): cv.string,
         vol.Required(ATTR_NAME): cv.string,
-        vol.Required(ATTR_IPS): vol.All(cv.ensure_list, [IP_ENTRY_SCHEMA]),
+        vol.Required(ATTR_IPS): vol.All(cv.ensure_list, [IP_ENTRY_SCHEMA], _AL_MENOS_UNA_IP),
         # Sin valor por defecto: si no se indica, se conserva la del grupo.
         vol.Optional(ATTR_DESCRIPTION): cv.string,
     }
@@ -131,26 +147,57 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> bool:
+    """v1 (API interna con usuario y contraseña) -> v2 (Open API).
+
+    Se conserva la MISMA entrada: los unique_id de las entidades llevan su
+    entry_id, así que borrarla y darla de alta otra vez las duplicaría. Se
+    quedan la URL, el site y el SSL; el usuario y la contraseña se borran
+    (ya no sirven). Faltan el omadacId, el client id y el secret: al
+    arrancar, async_setup_entry los pide con el formulario de reautenticar.
+    """
+    if entry.version > 2:
+        return False  # una versión más nueva: no se sabe bajar
+    if entry.version == 1:
+        old = entry.data
+        port = old.get(CONF_PORT, 443)
+        url = f"https://{old[CONF_HOST]}" + ("" if port == 443 else f":{port}")
+        hass.config_entries.async_update_entry(
+            entry,
+            data={
+                CONF_URL: url,
+                CONF_SITE_NAME: old.get(CONF_SITE_NAME, ""),
+                CONF_VERIFY_SSL: old.get(CONF_VERIFY_SSL, False),
+            },
+            version=2,
+        )
+        _LOGGER.info("Entrada migrada a la Open API: faltan las credenciales")
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> bool:
     """Configura una entrada de Omada IP Groups."""
     data = entry.data
+    if not all(data.get(key) for key in (CONF_OMADAC_ID, CONF_CLIENT_ID, CONF_CLIENT_SECRET)):
+        # Recién migrada desde la v1 (o datos incompletos): HA muestra
+        # «Reautenticar» y pide los datos de la Open API.
+        raise ConfigEntryAuthFailed("Faltan los datos de la Open API de Omada")
 
     def session_factory() -> aiohttp.ClientSession:
-        # La sesión la cierra el cliente (al descargar o al reconectar).
+        # La sesión la cierra el cliente (al descargar).
         return async_create_clientsession(
             hass,
             verify_ssl=data[CONF_VERIFY_SSL],
             auto_cleanup=False,
-            cookie_jar=aiohttp.CookieJar(unsafe=True),
             timeout=REQUEST_TIMEOUT,
         )
 
-    client = OmadaLocalClient(
-        host=data[CONF_HOST],
-        port=data[CONF_PORT],
-        username=data[CONF_USERNAME],
-        password=data[CONF_PASSWORD],
-        site_name=data[CONF_SITE_NAME],
+    client = OmadaOpenApiClient(
+        url=data[CONF_URL],
+        omadac_id=data[CONF_OMADAC_ID],
+        client_id=data[CONF_CLIENT_ID],
+        client_secret=data[CONF_CLIENT_SECRET],
+        site_name=data.get(CONF_SITE_NAME, ""),
         verify_ssl=data[CONF_VERIFY_SSL],
         session_factory=session_factory,
     )
@@ -159,20 +206,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> boo
         await client.async_setup()
     except OmadaAuthError as err:
         await client.async_close()
-        # Sin reintentos (acumularían logins fallidos en el controlador); HA
-        # avisa y pide el usuario y la contraseña nuevos (config_flow, reauth).
-        raise ConfigEntryAuthFailed(f"Autenticación fallida contra el controlador Omada: {err}") from err
+        # Sin reintentos (acumularían intentos fallidos en el controlador); HA
+        # avisa y pide los datos nuevos (config_flow, reauth).
+        raise ConfigEntryAuthFailed(f"El controlador Omada rechaza las credenciales: {err}") from err
     except OmadaApiError as err:
         # Controlador apagado, reiniciándose o aún arrancando (p. ej. si tras
         # un corte de luz HA arranca antes que él): HA reintenta solo.
         await client.async_close()
         raise ConfigEntryNotReady(f"No se pudo conectar al controlador Omada: {err}") from err
 
-    if client.site_name and client.site_name != data[CONF_SITE_NAME]:
+    if client.site_name and client.site_name != data.get(CONF_SITE_NAME):
         # El site configurado no existe y el cliente ha usado el primero. Se
         # fija el real: así no se avisa en cada arranque y, si algún día se
         # crea otro site, la integración no cambia de site sin avisar.
-        _LOGGER.info("Se guarda el site '%s' en lugar de '%s'", client.site_name, data[CONF_SITE_NAME])
+        _LOGGER.info("Se guarda el site '%s' en lugar de '%s'", client.site_name, data.get(CONF_SITE_NAME))
         hass.config_entries.async_update_entry(
             entry, data={**data, CONF_SITE_NAME: client.site_name}
         )
@@ -276,6 +323,8 @@ def _client_service(
         coordinator = _get_first_coordinator(call.hass)
         try:
             await action(coordinator, dict(call.data))
+        except OmadaEmptyGroupError as err:
+            raise HomeAssistantError(str(err)) from err
         except OmadaApiError as err:
             raise HomeAssistantError(f"{error}: {err}") from err
         await coordinator.async_refresh()

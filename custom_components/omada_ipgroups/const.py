@@ -4,9 +4,14 @@ DOMAIN = "omada_ipgroups"
 
 CONF_SITE_NAME = "site_name"
 CONF_VERIFY_SSL = "verify_ssl"
+# Open API (desde la v0.5.0): ID del controlador. La URL, el client id y el
+# client secret usan las constantes de HA (CONF_URL, CONF_CLIENT_ID,
+# CONF_CLIENT_SECRET).
+CONF_OMADAC_ID = "omadac_id"
 
 DEFAULT_PORT = 443
-DEFAULT_SITE_NAME = "Default"
+# Vacío: el único site del controlador (o el primero, si hay varios).
+DEFAULT_SITE_NAME = ""
 DEFAULT_VERIFY_SSL = False
 DEFAULT_SCAN_INTERVAL = 120  # segundos
 

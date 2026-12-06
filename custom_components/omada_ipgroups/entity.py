@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -17,12 +17,15 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 if TYPE_CHECKING:
     from .coordinator import OmadaIPGroupsCoordinator
 
+from .api import url_host_port
 from .const import DEFAULT_PORT, DOMAIN
 
 
 def hub_device_info(entry: ConfigEntry) -> DeviceInfo:
-    host = entry.data.get(CONF_HOST)
-    port = entry.data.get(CONF_PORT, DEFAULT_PORT)
+    # Desde la v0.5.0 la entrada guarda la URL; el nombre y el enlace salen
+    # igual que antes («Omada IP Groups (<host>)», https://<host>[:puerto]).
+    host, port = url_host_port(entry.data.get(CONF_URL, ""))
+    host = host or None
     url = None
     if host:
         url = f"https://{host}" if port == DEFAULT_PORT else f"https://{host}:{port}"

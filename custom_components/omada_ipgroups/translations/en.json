@@ -2,41 +2,43 @@
   "config": {
     "step": {
       "user": {
-        "title": "Connect to the Omada controller",
-        "description": "Enter the local login details of your Omada controller (the TP-Link cloud is not used).",
+        "title": "Connect to the Omada controller (Open API)",
+        "description": "Uses the official Open API of the local controller: create an application in Client mode with a role that can modify the site's network settings. The URL is the controller's, on port 443, e.g. https://10.0.0.2.",
         "data": {
-          "host": "Host / IP",
-          "port": "Port",
-          "username": "Username",
-          "password": "Password",
-          "site_name": "Site name",
+          "url": "Controller URL",
+          "omadac_id": "Omada ID (omadacId)",
+          "client_id": "Client ID",
+          "client_secret": "Client Secret",
+          "site_name": "Site name (empty: the only one)",
           "verify_ssl": "Verify SSL certificate"
         }
       },
       "reconfigure": {
         "title": "Change the connection to the controller",
-        "description": "Change the IP, port, username or site without removing the integration: devices and entities are kept. Leave the password empty to keep the current one.",
+        "description": "Change the URL, the Open API credentials or the site without removing the integration: devices and entities are kept. Leave the Client Secret empty to keep the current one.",
         "data": {
-          "host": "Host / IP",
-          "port": "Port",
-          "username": "Username",
-          "password": "Password (empty = current one)",
-          "site_name": "Site name",
+          "url": "Controller URL",
+          "omadac_id": "Omada ID (omadacId)",
+          "client_id": "Client ID",
+          "client_secret": "Client Secret (empty = current one)",
+          "site_name": "Site name (empty: the only one)",
           "verify_ssl": "Verify SSL certificate"
         }
       },
       "reauth_confirm": {
-        "title": "The controller rejected the login",
-        "description": "The Omada controller ({host}) no longer accepts the saved username or password. Enter the current ones.",
+        "title": "Omada Open API details",
+        "description": "The controller ({url}) does not accept the saved credentials, or the integration has just moved to the official Open API. Enter the details of the application created on the controller. Devices and entities are kept.",
         "data": {
-          "username": "Username",
-          "password": "Password"
+          "url": "Controller URL",
+          "omadac_id": "Omada ID (omadacId)",
+          "client_id": "Client ID",
+          "client_secret": "Client Secret"
         }
       }
     },
     "error": {
-      "invalid_auth": "Wrong username or password.",
-      "cannot_connect": "Could not connect to the controller. Check the host and port.",
+      "invalid_auth": "The controller does not accept the Omada ID, Client ID or Client Secret.",
+      "cannot_connect": "Could not connect to the controller. Check the URL (port 443).",
       "unknown": "Unexpected error."
     },
     "abort": {
@@ -56,11 +58,11 @@
         },
         "ips": {
           "name": "IPs",
-          "description": "IPs to include. Each item accepts ip (also as CIDR, \"10.0.0.0/24\"), mask (optional, 32 by default) and description (optional)."
+          "description": "IPs to include (at least one: Omada does not allow empty groups). Each item accepts ip (also CIDR, \"10.0.0.0/24\"), mask (optional, 32 by default) and description (optional)."
         },
         "description": {
           "name": "Description",
-          "description": "Optional group description."
+          "description": "Ignored: IP groups have no description in the Open API."
         }
       }
     },
@@ -78,11 +80,11 @@
         },
         "ips": {
           "name": "IPs",
-          "description": "Full list of IPs the group will have after the update."
+          "description": "Full list of IPs the group will have after the update (at least one)."
         },
         "description": {
           "name": "Description",
-          "description": "New group description. If omitted, the current one is kept."
+          "description": "Ignored: IP groups have no description in the Open API."
         }
       }
     },

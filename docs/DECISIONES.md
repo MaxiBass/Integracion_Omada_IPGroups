@@ -8,6 +8,9 @@ pendiente.
 
 ## 1. Cómo se habla con el controlador
 
+> Desde la v0.5.0 la integración usa la Open API oficial (§13). Lo que
+> sigue describe la API interna de las versiones anteriores.
+
 La integración se escribió a principios de agosto de 2026 a partir de las
 peticiones que hace el propio panel web del controlador (un OC220 con
 firmware 5.x), capturadas con las DevTools del navegador. No usa la API
@@ -503,4 +506,105 @@ En el HA real el aviso sale **una sola vez por arranque**: recargar la
 integración no lo repite. Para comprobar que ha desaparecido hay que
 reiniciar HA tras instalar la versión nueva y buscar «omada_ipgroups» en el
 registro.
+
+## 13. Paso a la Open API oficial (v0.5.0, diciembre de 2026)
+
+Hasta la v0.4.1 la integración hablaba con la API interna del panel web,
+sacada por ingeniería inversa, con el usuario y la contraseña de un
+administrador (§1). Maxi pidió pasarla a la **Open API oficial** del
+controlador local (ya se había descartado como plan B en §8), dejando las
+entidades y su comportamiento exactamente igual.
+
+### Credencial
+
+Una aplicación de la Open API en modo **Cliente** (client credentials),
+creada en el controlador con un rol propio que solo puede modificar la
+configuración de red y solo el sitio de casa. HA guarda la URL, el ID de
+Omada (omadacId), el Client ID y el Client Secret; nada de usuario y
+contraseña. El ID de Omada se tapa en los mensajes de error y en el
+diagnóstico.
+
+### Rutas, y cómo se confirmó cada una
+
+Fuentes: la especificación OpenAPI que genera el propio controlador
+(publicada en `MiguelTVMS/tplink-omada-mcp/docs/openapi`) y el SDK
+`tohaker/omada-go-sdk` (clase `ProfilesAPI`), que coinciden. Después, el
+07/12/2026, todo se probó contra el controlador de casa (OC220, 6.3) con la
+acción `shell_command.omada_api`. Cada escritura se simuló primero y se
+envió con el «sí» de Maxi, sobre un **grupo de prueba creado para la ocasión
+y borrado al final**, nunca con los grupos de verdad:
+
+| Operación | Ruta | Comprobado en el real |
+|---|---|---|
+| Token | `POST /openapi/authorize/token?grant_type=client_credentials`, cuerpo `{omadacId, client_id, client_secret}` | Sí (Maxi, al crear la app) |
+| Renovar | `…?grant_type=refresh_token` | No (ver abajo) |
+| Site | `GET /openapi/v1/{omadacId}/sites?page=1&pageSize=100` → `result.data[].siteId` | Sí |
+| Leer los grupos IP | `GET …/sites/{siteId}/profiles/groups/0` (solo los de tipo 0) | Sí; los `groupId` son los mismos que daba la API interna |
+| Crear | `POST …/profiles/groups` → `result.id` | Sí |
+| Modificar | `PATCH …/profiles/groups/0/{groupId}` | Sí: **conserva el id**, así que las ACL que usan el grupo siguen funcionando |
+| Borrar | `DELETE …/profiles/groups/0/{groupId}` | Sí (la especificación no lista `{groupType}` como parámetro, pero la ruta lo lleva y funciona) |
+
+### Lo que se descubrió con el grupo de prueba
+
+- **El PATCH exige el grupo entero.** Uno parcial (solo nombre y tipo) lo
+  rechaza con `errorCode -1001` «The ipList of group should not be empty»
+  **con HTTP 200**, sin tocar nada. Así que se sigue haciendo como antes:
+  leer el grupo, cambiar la lista y reenviarlo entero, con el candado.
+- **Un grupo IP no puede quedar vacío.** Dos consecuencias, decididas con
+  Maxi:
+  - «Crear grupo» crea el grupo con su primera IP: hay dos campos nuevos en
+    el dispositivo del controlador, «IP del nuevo grupo» y «Descripción de
+    esa IP» (entidades nuevas, no cambian las que había). Sin IP, avisa. El
+    servicio `create_group` exige al menos una IP.
+  - Quitar la última IP de un grupo, del todo o temporalmente, se rechaza
+    antes de mandar nada con «No se puede dejar un grupo vacío: bórralo o
+    añade otra IP antes». En casa le pasaría a «Salida NTP», que tiene una.
+- **Una IP sin descripción se acepta** sin el campo `description`. Vacío no
+  vale (la especificación pide de 1 a 512 caracteres), así que se omite.
+- En la Open API **los grupos IP no tienen descripción propia** (solo los de
+  países) ni el campo `key` de cada IP de la API interna. La `description`
+  de los servicios `create_group` y `update_group` se acepta y se ignora,
+  para no romper automatizaciones.
+- El grupo integrado `IPGroup_Any` no se puede editar (-33729). La
+  integración sigue creando sus botones (decisión de Maxi, §6): pulsarlos da
+  ese error.
+
+### Token
+
+El token dura 2 h. Se renueva 5 min antes de caducar con el refresh token
+(de un solo uso, 14 días). La documentación se contradice sobre dónde van
+los parámetros de la renovación: dice que en el cuerpo, pero su ejemplo los
+pone en la URL, así que van en los dos sitios. **La renovación no está
+probada en el real**: si falla, se pide un token nuevo con las credenciales,
+que sí lo está. Si una petición vuelve con el token rechazado (-44112,
+-44113 o HTTP 401), se pide otro y se repite **una vez**; varias peticiones a
+la vez piden un solo token. Credenciales malas (-44106, -44116) al arrancar →
+HA pide los datos («Reautenticar») sin reintentar. Controlador caído →
+`ConfigEntryNotReady` al arrancar, y en marcha las entidades pasan a «no
+disponible» y HA avisa una sola vez, no en cada sondeo.
+
+### La entrada de casa
+
+Los `unique_id` de las entidades llevan el `entry_id`, así que no se puede
+borrar la entrada y darla de alta otra vez. La entrada pasa a la versión 2:
+`async_migrate_entry` guarda la URL (sacada del host y el puerto), el site y
+el SSL, y **borra el usuario y la contraseña**. Al arrancar faltan las
+credenciales de la Open API y HA muestra «Reautenticar», con la URL ya
+puesta. Simulada la actualización con el código de la v0.4.1 y el de la
+v0.5.0 sobre el mismo `.storage`: la misma entrada (mismo `entry_id` y
+`unique_id`), las 24 entidades con el mismo `entity_id`, los mismos
+dispositivos (id, enlace al controlador, nombre y URL) y, de nuevo, solo los
+dos campos de «Crear grupo». Volver a la v0.4.x después no funciona: la
+entrada ya es de la versión 2 y no tiene usuario ni contraseña.
+
+### Pruebas
+
+`tests/test_omada_ipgroups.py` imita la Open API al nivel HTTP con todo lo
+anterior: token y su caducidad, refresh token de un solo uso, errorCode con
+HTTP 200, PATCH parcial y grupo vacío rechazados, descripción vacía
+rechazada y grupo «Any» no editable. Así se prueba el cliente real entero.
+149 comprobaciones, todas bien con HA 2026.12.0 y 2026.11.0. Incluye la
+migración desde una entrada v1 y que el registro de HA nunca muestre el
+Client Secret ni el ID de Omada; esto último falló en la primera versión
+(los mensajes de error llevaban la ruta con el omadacId) y se corrigió.
 

@@ -8,7 +8,8 @@ Es **público** a propósito, porque HACS no lee repos privados (ver
 `Integracion_Riego/CLAUDE.md`). Por eso:
 
 - **Nunca** subir datos reales de la red de casa: ni las IPs de los grupos,
-  ni las descripciones de los dispositivos, ni el usuario del controlador.
+  ni las descripciones de los dispositivos, ni el ID de Omada (omadacId) ni
+  las credenciales de la Open API (Client ID / Client Secret).
   Las pruebas y la documentación usan datos inventados (`10.0.0.x`).
 - Las comprobaciones con datos reales se hacen en el scratchpad de la sesión.
 
@@ -25,14 +26,14 @@ Es **público** a propósito, porque HACS no lee repos privados (ver
 
 ```
 custom_components/omada_ipgroups/
-  api.py          cliente de la API web local del controlador (sin HA)
+  api.py          cliente de la Open API oficial del controlador (sin HA)
   coordinator.py  sondeo de los grupos cada 120 s
   __init__.py     alta de la entrada, dispositivo del controlador, servicios
   temporal.py     IPs quitadas temporalmente: registro en disco y vuelta sola
   entity.py       DeviceInfo, clase base de las entidades de un grupo y su alta
   util.py         validación de IPs (IPv4, admite CIDR)
   sensor.py, text.py, select.py, number.py, button.py
-  config_flow.py  alta, reconfigurar y volver a pedir la contraseña
+  config_flow.py  alta, reconfigurar y volver a pedir las credenciales
   diagnostics.py  diagnóstico descargable, sin credenciales
   services.yaml, strings.json, translations/
   brand/          icono propio (HA 2026.9 lo lee de aquí)
@@ -53,8 +54,10 @@ En particular:
   `info[...]`, `.get()`…). Para registrar un dispositivo,
   `async_get_or_create_from_info(device_info=…)` (§12).
 - Todo cambio de un grupo pasa por el candado del cliente (`_write_lock`), y
-  solo se reconecta y repite con sesión caducada; un rechazo del controlador
-  no se repite, ni un POST tras un fallo de red (§11).
+  solo se pide otro token y se repite con el token caducado (-44112/-44113 o
+  HTTP 401); un rechazo del controlador no se repite, ni un POST tras un
+  fallo de red (§11, §13).
+- Omada no admite grupos IP vacíos y el PATCH exige el grupo entero (§13).
 
 ## Flujo para editar
 
@@ -85,7 +88,18 @@ homeassistant` falla, recrearlo con `python3 -m venv --clear /tmp/hav`.
 
 ## Credenciales
 
-La integración no guarda credenciales en el código: el usuario y la
-contraseña del controlador se introducen en el formulario de alta y HA los
-guarda en su propio almacenamiento (`.storage/core.config_entries`), fuera
-de este repositorio.
+La integración no guarda credenciales en el código: la URL, el ID de Omada,
+el Client ID y el Client Secret de la Open API se introducen en el formulario
+de alta y HA los guarda en su propio almacenamiento
+(`.storage/core.config_entries`), fuera de este repositorio. El ID de Omada
+no sale en los mensajes de error ni en el diagnóstico (se tapa).
+
+## Probar contra el controlador real
+
+En casa hay una acción `shell_command.omada_api` (datos: `metodo`, `ruta`
+con `{omadacId}` y `{siteId}`, `cuerpo`, `confirmado`). Las lecturas son
+libres. **Toda escritura se simula primero** (sin `confirmado`), se le
+enseña a Maxi y solo se envía con su «sí». Las pruebas de escritura, con un
+grupo de prueba que se crea y se borra, nunca con «Sin Internet» ni «Salida
+NTP». Ver DECISIONES §13.
+

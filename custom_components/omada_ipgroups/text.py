@@ -1,7 +1,9 @@
 """Entidades `text`: campos editables en memoria, sin necesidad de helpers.
 
 Por grupo: "IP a añadir" y "Descripción de la IP a añadir".
-Global (bajo el propio controlador): "Nombre del nuevo grupo".
+Globales (bajo el propio controlador): "Nombre del nuevo grupo" y, como
+Omada no admite grupos IP vacíos, "IP del nuevo grupo" y "Descripción de esa
+IP" (DECISIONES §13).
 """
 from __future__ import annotations
 
@@ -26,8 +28,14 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
 
-    # Entidad global: nombre para el próximo grupo a crear.
-    async_add_entities([OmadaNewGroupNameText(entry)])
+    # Entidades globales: el próximo grupo a crear y su primera IP.
+    async_add_entities(
+        [
+            OmadaNewGroupNameText(entry),
+            _OmadaHubText(entry, "new_group_ip", "IP del nuevo grupo", "mdi:ip-network"),
+            _OmadaHubText(entry, "new_group_ip_desc", "Descripción de esa IP", "mdi:text"),
+        ]
+    )
 
     async_setup_group_entities(
         entry,
@@ -93,6 +101,25 @@ class OmadaNewGroupNameText(TextEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         self._entry = entry
         self._attr_unique_id = f"{entry.entry_id}_new_group_name"
+        self._attr_native_value = ""
+        self._attr_device_info = hub_device_info(entry)
+
+    async def async_set_value(self, value: str) -> None:
+        self._attr_native_value = value
+        self.async_write_ha_state()
+
+
+class _OmadaHubText(TextEntity):
+    """Campo global en memoria (bajo el controlador), como el del nombre."""
+
+    _attr_has_entity_name = True
+    _attr_mode = TextMode.TEXT
+    _attr_native_max = 100
+
+    def __init__(self, entry: ConfigEntry, suffix: str, name: str, icon: str) -> None:
+        self._attr_unique_id = f"{entry.entry_id}_{suffix}"
+        self._attr_name = name
+        self._attr_icon = icon
         self._attr_native_value = ""
         self._attr_device_info = hub_device_info(entry)
 

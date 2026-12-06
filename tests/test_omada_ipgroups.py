@@ -4,9 +4,11 @@
 
 Arrancan un Home Assistant real (el del venv) en un directorio temporal, con
 la integración enlazada en `custom_components/`. El controlador Omada es un
-doble en memoria: se sustituye solo la capa HTTP del cliente
-(`_async_request`, login y calentamiento de sesión), así que la lógica de
-`api.py` —leer el grupo, rehacer la lista, construir el PATCH— es la real.
+doble en memoria que imita la Open API al nivel HTTP (token, errorCode,
+PATCH del grupo entero, grupos que no pueden quedar vacíos...), tal como se
+comprobó contra el controlador real el 07/12/2026 (DECISIONES §13). Todo
+`api.py` —token, renovación, reintentos, leer el grupo, rehacer la lista,
+construir el PATCH— es el código real.
 
 Todas las IPs, nombres y descripciones son inventados: este repositorio es
 público.
@@ -81,105 +83,145 @@ def test_manifest_y_traducciones() -> None:
               f"icono propio en brand/ con los tamaños de HA {tamanos}")
 
 
-# ── Controlador Omada falso ──────────────────────────────────────────
+# ── Controlador Omada falso (Open API, al nivel HTTP) ────────────────
+
+OMADAC = "omadac-prueba"
+CLIENT_ID = "cliente-prueba"
+SECRETO = "secreto-prueba"
 
 
 class ControladorFalso:
-    """Lo que el cliente ve del controlador: sites, grupos y fallos a demanda."""
+    """Lo que el cliente ve del controlador por la Open API.
+
+    Imita lo comprobado en el real: errorCode con HTTP 200, el token en la
+    cabecera `Authorization: AccessToken=…`, el PATCH que exige el grupo
+    entero, los grupos IP que no pueden quedar vacíos, la descripción vacía
+    que no se admite y el grupo «Any» que no se puede editar.
+    """
 
     def __init__(self) -> None:
         self.caido = False
         self.clave_mala = False
-        self.sites = [{"id": "site1", "name": "Casa"}]
+        self.sites = [{"siteId": "site1", "name": "Casa"}]
         self.grupos: dict[str, dict] = {
             "g1": {
-                "groupId": "g1",
-                "name": "Invitados",
-                "type": 0,
-                "description": "Red de invitados",
-                "ipList": [{"ip": "10.0.0.20", "mask": 32, "description": "Tablet", "key": 1}],
+                "groupId": "g1", "name": "Invitados", "type": 0, "count": 1,
+                "ipList": [{"ip": "10.0.0.20", "mask": 32, "description": "Tablet"}],
             },
-            "g2": {"groupId": "g2", "name": "Bloqueados", "type": 0, "description": None, "ipList": []},
-            # Un grupo de MACs: la integración solo gestiona los de IP.
+            "g2": {
+                "groupId": "g2", "name": "Bloqueados", "type": 0, "count": 1,
+                "ipList": [{"ip": "10.0.0.70", "mask": 32, "description": "Consola"}],
+            },
+            # Un grupo de MACs: la lectura por tipo (/groups/0) no lo trae.
             "m1": {"groupId": "m1", "name": "Por MAC", "type": 2, "macAddressList": []},
         }
+        self.tokens: set[str] = set()
+        self.refresh_tokens: set[str] = set()
+        self.pedidos_token: list[str] = []  # grant_type de cada petición de token
+        self.peticiones: list[tuple[str, str, dict | None]] = []
         self.clientes: list = []
-        self._siguiente = 1
+        self._n = 0
         # Segundos que tarda cada respuesta: con > 0, dos operaciones a la
         # vez se intercalan como en el controlador de verdad.
         self.retardo = 0.0
         # El controlador contesta «OK» al PATCH pero no lo aplica.
         self.ignorar_patch = False
+        # Respuestas forzadas (status, cuerpo) o excepciones, para las
+        # siguientes peticiones que no son de token.
+        self.forzadas: list = []
 
-    def responder(self, method: str, path: str, cuerpo: dict | None):
-        sites = "/c1/api/v2/sites"
-        grupos = f"{sites}/site1/setting/profiles/groups"
+    def caducar_tokens(self) -> None:
+        self.tokens.clear()
+
+    def patches(self) -> list[dict]:
+        return [c for m, _p, c in self.peticiones if m == "PATCH"]
+
+    def _nuevo_token(self) -> dict:
+        self._n += 1
+        token, refresh = f"AT-{self._n}", f"RT-{self._n}"
+        self.tokens.add(token)
+        self.refresh_tokens.add(refresh)
+        return {"errorCode": 0, "msg": "ok", "result": {
+            "accessToken": token, "tokenType": "bearer", "expiresIn": 7200, "refreshToken": refresh}}
+
+    def responder(self, method: str, url: str, params: dict | None, cuerpo: dict | None,
+                  headers: dict | None):
+        from urllib.parse import urlsplit
+
+        path = urlsplit(url).path
+        params = params or {}
+        if path == "/openapi/authorize/token":
+            grant = params.get("grant_type")
+            self.pedidos_token.append(grant)
+            if self.clave_mala:
+                return 200, {"errorCode": -44106, "msg": "The client id or client secret is invalid"}
+            if grant == "client_credentials":
+                if (cuerpo or {}) != {"omadacId": OMADAC, "client_id": CLIENT_ID, "client_secret": SECRETO}:
+                    return 200, {"errorCode": -44106, "msg": "The client id or client secret is invalid"}
+                return 200, self._nuevo_token()
+            if grant == "refresh_token":
+                refresh = params.get("refresh_token")
+                if refresh not in self.refresh_tokens:
+                    return 200, {"errorCode": -44114, "msg": "The refresh token has expired"}
+                self.refresh_tokens.discard(refresh)  # de un solo uso
+                return 200, self._nuevo_token()
+            return 200, {"errorCode": -44111, "msg": "The Grant Type is Invalid"}
+
+        self.peticiones.append((method, path, copy.deepcopy(cuerpo)))
+        if self.forzadas:
+            return self.forzadas.pop(0)
+        token = (headers or {}).get("Authorization", "").removeprefix("AccessToken=")
+        if token not in self.tokens:
+            return 200, {"errorCode": -44112, "msg": "The access token has expired"}
+
+        sites = f"/openapi/v1/{OMADAC}/sites"
+        grupos = f"{sites}/site1/profiles/groups"
         if method == "GET" and path == sites:
-            return {"data": copy.deepcopy(self.sites)}
-        if path == grupos and method == "GET":
-            return {"data": copy.deepcopy(list(self.grupos.values()))}
-        if path == grupos and method == "POST":
-            gid = f"n{self._siguiente}"
-            self._siguiente += 1
-            self.grupos[gid] = {"groupId": gid, **copy.deepcopy(cuerpo)}
-            return None
+            return 200, {"errorCode": 0, "msg": "Success.", "result": {"data": copy.deepcopy(self.sites)}}
+        if method == "GET" and path == f"{grupos}/0":
+            lista = [g for g in self.grupos.values() if g.get("type") == 0]
+            return 200, {"errorCode": 0, "msg": "Success.", "result": copy.deepcopy(lista)}
+        if method == "POST" and path == grupos:
+            error = self._validar(cuerpo)
+            if error:
+                return 200, error
+            self._n += 1
+            gid = f"n{self._n}"
+            self.grupos[gid] = {"groupId": gid, "count": len(cuerpo["ipList"]), **copy.deepcopy(cuerpo)}
+            return 200, {"errorCode": 0, "msg": "Success.", "result": {"id": gid}}
         if path.startswith(f"{grupos}/0/"):
             gid = path.rsplit("/", 1)[1]
+            if gid not in self.grupos:
+                return 200, {"errorCode": -33703, "msg": "This group does not exist."}
+            if self.grupos[gid].get("buildIn"):
+                return 200, {"errorCode": -33729, "msg": "Default IpGroup not allowed to be edited."}
             if method == "DELETE":
                 self.grupos.pop(gid)
-                return None
+                return 200, {"errorCode": 0, "msg": "Success."}
             if method == "PATCH":
-                if self.ignorar_patch:
-                    return None
-                self.grupos[gid].update(
-                    {k: copy.deepcopy(cuerpo[k]) for k in ("name", "ipList", "description")}
-                )
-                return None
+                error = self._validar(cuerpo)
+                if error:
+                    return 200, error
+                if not self.ignorar_patch:
+                    self.grupos[gid].update({"name": cuerpo["name"], "ipList": copy.deepcopy(cuerpo["ipList"]),
+                                             "count": len(cuerpo["ipList"])})
+                return 200, {"errorCode": 0, "msg": "Success."}
         raise AssertionError(f"petición inesperada {method} {path}")
 
-
-def instalar_doble(controlador: ControladorFalso) -> None:
-    """Sustituye OmadaLocalClient por una subclase que habla con el doble."""
-    import custom_components.omada_ipgroups as integracion
-    from custom_components.omada_ipgroups import api, config_flow
-
-    class ClienteFalso(api.OmadaLocalClient):
-        def __init__(self, *args, **kwargs) -> None:
-            super().__init__(*args, **kwargs)
-            controlador.clientes.append(self)
-
-        async def _async_warm_up_session(self) -> None:
-            if controlador.caido:
-                raise api.OmadaConnectionError("el controlador no responde")
-
-        async def _async_login(self) -> None:
-            if controlador.clave_mala:
-                raise api.OmadaAuthError("Invalid username or password")
-            self._token, self._omadac_id = "tok", "c1"
-
-        async def _async_request(self, method, path, json_body=None, params=None, _retry=True):
-            if controlador.caido:
-                raise api.OmadaConnectionError("el controlador no responde")
-            if controlador.retardo:
-                await asyncio.sleep(controlador.retardo)
-            return controlador.responder(method, path, json_body)
-
-    integracion.OmadaLocalClient = ClienteFalso
-    config_flow.OmadaLocalClient = ClienteFalso
-
-    # La sesión de HA necesita el componente `network` (resolvedor DNS con
-    # zeroconf), que el HA mínimo de estas pruebas no carga. Aquí basta una
-    # sesión de aiohttp con los mismos parámetros.
-    import aiohttp
-
-    def sesion(hass, verify_ssl=True, auto_cleanup=True, **kwargs):
-        assert auto_cleanup is False and kwargs["cookie_jar"]._unsafe, "sesión mal configurada"
-        return aiohttp.ClientSession(**kwargs)
-
-    integracion.async_create_clientsession = sesion
-
-
-# ── Cliente HTTP real (api.py) contra una sesión falsa ───────────────
+    @staticmethod
+    def _validar(cuerpo: dict | None) -> dict | None:
+        """Lo que el controlador real rechaza con -1001 sin tocar nada."""
+        cuerpo = cuerpo or {}
+        if not cuerpo.get("name") or "type" not in cuerpo:
+            return {"errorCode": -1001, "msg": "Invalid request parameters."}
+        if not cuerpo.get("ipList"):
+            return {"errorCode": -1001, "msg": "The ipList of group should not be empty."}
+        for entrada in cuerpo["ipList"]:
+            if "description" in entrada and not entrada["description"]:
+                return {"errorCode": -1001, "msg": "Invalid request parameters."}
+            if set(entrada) - {"ip", "mask", "description"}:
+                return {"errorCode": -1001, "msg": "Invalid request parameters."}
+        return None
 
 
 class _RespuestaFalsa:
@@ -187,42 +229,66 @@ class _RespuestaFalsa:
         self.cuerpo, self.status, self.retardo = cuerpo, status, retardo
 
     async def __aenter__(self):
+        if self.retardo:
+            await asyncio.sleep(self.retardo)
         return self
 
     async def __aexit__(self, *exc) -> bool:
         return False
 
     async def json(self, content_type=None):
-        if self.retardo:
-            await asyncio.sleep(self.retardo)
         if isinstance(self.cuerpo, str):
             raise ValueError("no es JSON")
         return self.cuerpo
 
-    async def read(self) -> bytes:
-        return b""
 
+class SesionFalsa:
+    """Una sesión de aiohttp que habla con el ControladorFalso."""
 
-class _SesionFalsa:
-    """Contesta con `responder(método, url)`: una respuesta o una excepción."""
-
-    def __init__(self, responder) -> None:
-        self.responder = responder
-        self.peticiones: list[tuple[str, str]] = []
+    def __init__(self, controlador: ControladorFalso) -> None:
+        self.controlador = controlador
         self.closed = False
 
-    def request(self, method, url, **kwargs):
-        self.peticiones.append((method, url))
-        respuesta = self.responder(method, url)
+    def request(self, method, url, params=None, json=None, headers=None, ssl=None, **_kw):
+        import aiohttp
+
+        c = self.controlador
+        if c.caido:
+            raise aiohttp.ClientConnectionError("el controlador no responde")
+        respuesta = c.responder(method, url, params, json, headers)
         if isinstance(respuesta, Exception):
             raise respuesta
-        return respuesta
-
-    def post(self, url, **kwargs):
-        return self.request("POST", url, **kwargs)
+        status, cuerpo = respuesta
+        return _RespuestaFalsa(cuerpo, status, c.retardo)
 
     async def close(self) -> None:
         self.closed = True
+
+
+def instalar_doble(controlador: ControladorFalso) -> None:
+    """Hace que la integración hable con el doble en vez de con la red."""
+    import custom_components.omada_ipgroups as integracion
+    from custom_components.omada_ipgroups import api, config_flow
+
+    class ClienteContado(api.OmadaOpenApiClient):
+        def __init__(self, *args, **kwargs) -> None:
+            kwargs.setdefault("session_factory", lambda: SesionFalsa(controlador))
+            super().__init__(*args, **kwargs)
+            controlador.clientes.append(self)
+
+    integracion.OmadaOpenApiClient = ClienteContado
+    config_flow.OmadaOpenApiClient = ClienteContado
+
+    # La sesión de HA necesita el componente `network` (resolvedor DNS con
+    # zeroconf), que el HA mínimo de estas pruebas no carga.
+    def sesion(hass, verify_ssl=True, auto_cleanup=True, **kwargs):
+        assert auto_cleanup is False, "la sesión la tiene que cerrar el cliente"
+        return SesionFalsa(controlador)
+
+    integracion.async_create_clientsession = sesion
+
+
+# ── Cliente HTTP real (api.py) contra el controlador falso ───────────
 
 
 def test_cliente_http() -> None:
@@ -233,40 +299,13 @@ def test_cliente_http() -> None:
         comprobar(False, "Home Assistant instalado en el venv (hace falta para las pruebas)")
         return
 
-    print("\nCliente HTTP (reintentos y sesión)")
+    print("\nCliente de la Open API (token, reintentos y grupos)")
 
-    class Cliente(api.OmadaLocalClient):
-        """El cliente real; solo el login y el site, contados y sin red."""
-
-        def __init__(self, responder, retardo: float = 0.0) -> None:
-            self.sesiones: list[_SesionFalsa] = []
-            self.logins = 0
-            self._responder = responder
-
-            def fabrica():
-                sesion = _SesionFalsa(responder)
-                self.sesiones.append(sesion)
-                return sesion
-
-            super().__init__("10.0.0.1", 443, "u", "p", "Casa", session_factory=fabrica)
-            self._session = fabrica()
-            self._token, self._omadac_id, self._site_id = "tok", "c1", "site1"
-
-        async def _async_warm_up_session(self) -> None:
-            pass
-
-        async def _async_login(self) -> None:
-            self.logins += 1
-            self._token = f"tok{self.logins}"
-
-        async def _async_resolve_site_id(self, _retry: bool = False) -> None:
-            pass
-
-        @property
-        def peticiones(self) -> list:
-            return [p for s in self.sesiones for p in s.peticiones]
-
-    ok = _RespuestaFalsa({"errorCode": 0, "result": {"data": []}})
+    def cliente(ctrl, secreto=SECRETO, omadac=OMADAC):
+        return api.OmadaOpenApiClient(
+            "10.0.0.1", omadac, CLIENT_ID, secreto, "Casa",
+            session_factory=lambda: SesionFalsa(ctrl),
+        )
 
     async def falla(coro, tipo) -> bool:
         try:
@@ -276,108 +315,152 @@ def test_cliente_http() -> None:
         return False
 
     async def recorrido() -> None:
-        # Rechazo normal del controlador: ni reconecta ni repite.
-        c = Cliente(lambda m, u: _RespuestaFalsa({"errorCode": -33004, "msg": "grupo en uso"}))
-        comprobar(await falla(c.async_delete_ip_group("g1"), api.OmadaApiError)
-                  and c.logins == 0 and len(c.peticiones) == 1,
-                  f"un rechazo (grupo en uso por una ACL) no reconecta ni repite ({len(c.peticiones)} peticiones)")
+        comprobar(api.normalize_url("10.0.0.1") == "https://10.0.0.1"
+                  and api.normalize_url(" https://10.0.0.1:443/ ") == "https://10.0.0.1:443"
+                  and api.url_host_port("https://10.0.0.1") == ("10.0.0.1", 443)
+                  and api.url_host_port("10.0.0.1:8043") == ("10.0.0.1", 8043),
+                  "la URL se normaliza (https://, sin barra final) y se saca host y puerto")
 
-        # Sesión caducada (-1200): reconecta y repite una vez.
-        respuestas = [_RespuestaFalsa({"errorCode": -1200, "msg": "logged out"}), ok]
-        c = Cliente(lambda m, u: respuestas.pop(0))
-        comprobar(await c.async_get_ip_groups() == [] and c.logins == 1 and len(c.peticiones) == 2,
-                  "sesión caducada (-1200): rehace el login y repite")
-        comprobar(c.sesiones[0].closed, "y cierra la sesión vieja")
+        # Alta: token con client_credentials y site por nombre.
+        ctrl = ControladorFalso()
+        c = cliente(ctrl)
+        await c.async_setup()
+        comprobar(ctrl.pedidos_token == ["client_credentials"] and c.site_name == "Casa",
+                  "al arrancar pide un token (client_credentials) y encuentra el site")
+        grupos = await c.async_get_ip_groups()
+        comprobar(sorted(g["groupId"] for g in grupos) == ["g1", "g2"],
+                  "lee solo los grupos IP (por tipo), no el de MACs")
 
-        # Página de login en HTML con un 200: también es sesión caducada.
-        respuestas = [_RespuestaFalsa("<html>login</html>"), ok]
-        c = Cliente(lambda m, u: respuestas.pop(0))
-        comprobar(await c.async_get_ip_groups() == [] and c.logins == 1,
-                  "respuesta HTML con 200 (sesión caducada): rehace el login")
+        # Credenciales malas: error de autenticación (HA pedirá los datos).
+        for que, kwargs in (("secret malo", {"secreto": "otro"}), ("ID de Omada malo", {"omadac": "otro"})):
+            c2 = cliente(ControladorFalso(), **kwargs)
+            comprobar(await falla(c2.async_setup(), api.OmadaAuthError), f"{que} → OmadaAuthError")
+        ctrl_caido = ControladorFalso()
+        ctrl_caido.caido = True
+        comprobar(await falla(cliente(ctrl_caido).async_setup(), api.OmadaConnectionError),
+                  "controlador caído → OmadaConnectionError (HA reintenta solo)")
 
-        # Sigue caducada tras reconectar: error, sin bucle.
-        c = Cliente(lambda m, u: _RespuestaFalsa({"errorCode": -1200}))
+        # Token rechazado (-44112): pide otro y repite una vez.
+        antes = len(ctrl.pedidos_token)
+        ctrl.caducar_tokens()
+        comprobar(len(await c.async_get_ip_groups()) == 2 and len(ctrl.pedidos_token) == antes + 1,
+                  "token caducado (-44112): pide otro y repite la petición")
+        comprobar(ctrl.pedidos_token[-1] == "refresh_token",
+                  f"y lo pide con el refresh token ({ctrl.pedidos_token[-1]})")
+
+        # Sigue rechazado tras renovarlo: error, sin bucle.
+        ctrl.forzadas = [(200, {"errorCode": -44112, "msg": "x"}), (200, {"errorCode": -44112, "msg": "x"})]
+        antes = len(ctrl.peticiones)
         comprobar(await falla(c.async_get_ip_groups(), api.OmadaApiError)
-                  and c.logins == 1 and len(c.peticiones) == 2,
-                  "si sigue caducada tras reconectar, da error (sin bucle)")
+                  and len(ctrl.peticiones) == antes + 2,
+                  "si el token nuevo también se rechaza, da error (sin bucle)")
+        ctrl.forzadas = []
 
-        # Fallo de red en un POST: no se repite (podría crear dos grupos).
-        c = Cliente(lambda m, u: aiohttp.ClientConnectionError("cortado"))
-        comprobar(await falla(c.async_create_ip_group("Nuevo", []), api.OmadaConnectionError)
-                  and len(c.peticiones) == 1 and c.logins == 0,
-                  "fallo de red en el POST de crear grupo: no se repite")
-        c = Cliente(lambda m, u: aiohttp.ClientConnectionError("cortado"))
-        comprobar(await falla(c.async_delete_ip_group("g1"), api.OmadaConnectionError)
-                  and len(c.peticiones) == 1,
-                  "ni el DELETE")
+        # HTTP 401: también es token caducado.
+        ctrl.forzadas = [(401, {"errorCode": -1, "msg": "no"})]
+        comprobar(len(await c.async_get_ip_groups()) == 2, "HTTP 401: pide otro token y repite")
 
-        # Fallo de red en un GET: reconecta y repite.
-        respuestas = [aiohttp.ClientConnectionError("cortado"), ok]
-        c = Cliente(lambda m, u: respuestas.pop(0))
-        comprobar(await c.async_get_ip_groups() == [] and c.logins == 1 and len(c.peticiones) == 2,
-                  "fallo de red en una lectura: reconecta y repite")
+        # Renovación antes de caducar: con el refresh token; si no vale, uno nuevo.
+        c._token_expires = 0
+        antes = len(ctrl.pedidos_token)
+        await c.async_get_ip_groups()
+        comprobar(ctrl.pedidos_token[antes:] == ["refresh_token"],
+                  "a punto de caducar: lo renueva con el refresh token")
+        ctrl.refresh_tokens.clear()
+        c._token_expires = 0
+        antes = len(ctrl.pedidos_token)
+        await c.async_get_ip_groups()
+        comprobar(ctrl.pedidos_token[antes:] == ["refresh_token", "client_credentials"],
+                  "si el refresh token ya no vale, pide uno nuevo con las credenciales")
+
+        # Varias peticiones con el token caducado a la vez: un solo token nuevo.
+        ctrl.retardo = 0.02
+        ctrl.caducar_tokens()
+        antes = len(ctrl.pedidos_token)
+        resultado = await asyncio.gather(*(c.async_get_ip_groups() for _ in range(3)), return_exceptions=True)
+        comprobar(all(isinstance(r, list) for r in resultado) and len(ctrl.pedidos_token) == antes + 1,
+                  f"tres peticiones con el token caducado a la vez: un solo token nuevo ({len(ctrl.pedidos_token) - antes})")
+        ctrl.retardo = 0.0
+
+        # Rechazo normal del controlador: ni renueva ni repite.
+        ctrl.forzadas = [(200, {"errorCode": -33717, "msg": "This IP group has been used in the ACL rule."})]
+        antes, antes_t = len(ctrl.peticiones), len(ctrl.pedidos_token)
+        comprobar(await falla(c.async_delete_ip_group("g1"), api.OmadaApiError)
+                  and len(ctrl.peticiones) == antes + 1 and len(ctrl.pedidos_token) == antes_t,
+                  "un rechazo (grupo en uso por una ACL, con HTTP 200) no se repite")
+        comprobar("g1" in ctrl.grupos, "y el grupo sigue ahí")
+
+        # Fallos de red: POST y DELETE no se repiten; GET y PATCH una vez.
+        for metodo, coro in (("POST", lambda: c.async_create_ip_group("X", [{"ip": "10.0.0.90"}])),
+                             ("DELETE", lambda: c.async_delete_ip_group("g2"))):
+            ctrl.forzadas = [aiohttp.ClientConnectionError("cortado")]
+            antes = len(ctrl.peticiones)
+            comprobar(await falla(coro(), api.OmadaConnectionError) and len(ctrl.peticiones) == antes + 1,
+                      f"fallo de red en un {metodo}: no se repite")
+        ctrl.forzadas = [aiohttp.ClientConnectionError("cortado")]
+        comprobar(len(await c.async_get_ip_groups()) == 2, "fallo de red en una lectura: se repite una vez")
 
         # Respuestas raras: error claro, no un KeyError/AttributeError.
         for cuerpo, que in (([1, 2], "una lista"), ({"errorCode": 0}, "sin `result`"),
-                            ({"msg": "?"}, "sin errorCode"),
-                            ({"errorCode": 0, "result": {"data": "x"}}, "grupos que no son lista")):
-            c = Cliente(lambda m, u, cuerpo=cuerpo: _RespuestaFalsa(cuerpo))
-            comprobar(await falla(c.async_get_ip_groups(), api.OmadaApiError) and c.logins == 0,
-                      f"respuesta con {que}: OmadaApiError sin reintentar")
+                            ({"msg": "?"}, "sin errorCode"), ({"errorCode": 0, "result": "x"}, "grupos que no son lista")):
+            ctrl.forzadas = [(200, cuerpo)]
+            comprobar(await falla(c.async_get_ip_groups(), api.OmadaApiError), f"respuesta con {que}: OmadaApiError")
+        ctrl.forzadas = [(500, "<html>error</html>"), (500, "<html>error</html>")]
+        comprobar(await falla(c.async_get_ip_groups(), api.OmadaConnectionError),
+                  "una página HTML de error: fallo de conexión, no un error raro")
 
-        # Dos peticiones fallan a la vez: una sola reconexión.
-        c = Cliente(lambda m, u: None)
-        c._responder = None
-        estado = {"c": c}
+        # El PATCH lleva el grupo entero; sin descripción, sin el campo.
+        ctrl.peticiones.clear()
+        await c.async_add_ip("g1", "10.0.0.21")
+        cuerpo = ctrl.patches()[-1]
+        comprobar(cuerpo == {"name": "Invitados", "type": 0, "ipList": [
+            {"ip": "10.0.0.20", "mask": 32, "description": "Tablet"}, {"ip": "10.0.0.21", "mask": 32}]},
+                  f"añadir una IP manda el grupo entero, sin `description` vacía ({cuerpo})")
+        comprobar([e["ip"] for e in ctrl.grupos["g1"]["ipList"]] == ["10.0.0.20", "10.0.0.21"],
+                  "y el controlador la guarda")
+        antes = len(ctrl.patches())
+        await c.async_add_ip("g1", "10.0.0.21")
+        comprobar(len(ctrl.patches()) == antes, "añadir una IP que ya está no manda nada")
+        antes = len(ctrl.patches())
+        await c.async_remove_ip("g1", "10.0.0.99")
+        comprobar(len(ctrl.patches()) == antes, "quitar una IP que no está tampoco")
 
-        def responder(m, u):
-            if estado["c"].logins == 0:
-                return _RespuestaFalsa({"errorCode": -1200}, retardo=0.02)
-            return _RespuestaFalsa({"errorCode": 0, "result": {"data": []}}, retardo=0.02)
+        # Grupo vacío: se rechaza antes de mandar nada.
+        antes = len(ctrl.peticiones)
+        comprobar(await falla(c.async_remove_ip("g2", "10.0.0.70"), api.OmadaEmptyGroupError)
+                  and not any(m == "PATCH" for m, *_ in ctrl.peticiones[antes:])
+                  and len(ctrl.grupos["g2"]["ipList"]) == 1,
+                  "quitar la última IP de un grupo: error claro, sin mandar el PATCH")
+        comprobar(await falla(c.async_create_ip_group("Vacío", []), api.OmadaEmptyGroupError),
+                  "crear un grupo sin IPs: error claro")
+        comprobar(await falla(c.async_update_ip_group("g1", "Invitados", []), api.OmadaEmptyGroupError),
+                  "update_group sin IPs: error claro")
 
-        for sesion in c.sesiones:
-            sesion.responder = responder
-        c._session_factory = lambda: (c.sesiones.append(_SesionFalsa(responder)) or c.sesiones[-1])
-        resultado = await asyncio.gather(c.async_get_ip_groups(), c.async_get_ip_groups(),
-                                         c.async_get_ip_groups(), return_exceptions=True)
-        comprobar(resultado == [[], [], []] and c.logins == 1,
-                  f"tres peticiones con la sesión caducada a la vez: un solo login ({c.logins}, {resultado})")
+        # El grupo «Any» del controlador no se puede editar.
+        ctrl.grupos["any"] = {"groupId": "any", "name": "IPGroup_Any", "type": 0, "buildIn": True,
+                              "ipList": [{"ip": "0.0.0.0", "mask": 0}]}
+        comprobar(await falla(c.async_add_ip("any", "10.0.0.5"), api.OmadaApiError)
+                  and ctrl.grupos["any"]["ipList"] == [{"ip": "0.0.0.0", "mask": 0}],
+                  "el grupo «Any» integrado no se toca (-33729)")
+        ctrl.grupos.pop("any")
 
-        # Dos add_ip a la vez en el cliente: el segundo lee después del PATCH del primero.
-        grupo = {"groupId": "g1", "name": "G", "type": 0, "description": "D", "ipList": []}
+        # Crear: devuelve el id y conserva las IPs.
+        resultado = await c.async_create_ip_group("Nuevo", [{"ip": "10.0.0.30", "description": ""}])
+        gid = (resultado or {}).get("id")
+        comprobar(gid in ctrl.grupos and ctrl.grupos[gid]["ipList"] == [{"ip": "10.0.0.30", "mask": 32}],
+                  "crear un grupo devuelve su id y no manda descripciones vacías")
 
-        def controlador(m, u):
-            if m == "PATCH":
-                cuerpo = c2.ultimo
-                grupo["ipList"] = copy.deepcopy(cuerpo["ipList"])
-                return _RespuestaFalsa({"errorCode": 0, "msg": "ok"}, retardo=0.02)
-            return _RespuestaFalsa({"errorCode": 0, "result": {"data": [copy.deepcopy(grupo)]}}, retardo=0.02)
+        # Dos add_ip a la vez: el segundo lee después del PATCH del primero.
+        ctrl.retardo = 0.02
+        await asyncio.gather(c.async_add_ip("g1", "10.0.0.61"), c.async_add_ip("g1", "10.0.0.62"))
+        ctrl.retardo = 0.0
+        comprobar({"10.0.0.61", "10.0.0.62"} <= {e["ip"] for e in ctrl.grupos["g1"]["ipList"]},
+                  "dos add_ip a la vez: entran los dos")
 
-        c2 = Cliente(controlador)
-        original = c2._async_patch_group
-
-        async def patch(group_id, name, ip_list, description):
-            c2.ultimo = {"ipList": ip_list}
-            return await original(group_id, name, ip_list, description)
-
-        c2._async_patch_group = patch
-        await asyncio.gather(c2.async_add_ip("g1", "10.0.0.61"), c2.async_add_ip("g1", "10.0.0.62"))
-        comprobar(sorted(e["ip"] for e in grupo["ipList"]) == ["10.0.0.61", "10.0.0.62"],
-                  f"dos add_ip a la vez en el cliente: entran las dos ({grupo['ipList']})")
-
-        # Login: solo usuario/contraseña mala es error de autenticación.
-        for codigo, tipo, que in ((-30109, api.OmadaAuthError, "usuario o contraseña mala"),
-                                  (-1, api.OmadaConnectionError, "otro rechazo del login")):
-            c = Cliente(lambda m, u, codigo=codigo: _RespuestaFalsa({"errorCode": codigo, "msg": "x"}))
-            excepcion = None
-            try:
-                await api.OmadaLocalClient._async_login(c)
-            except api.OmadaApiError as err:
-                excepcion = err
-            comprobar(type(excepcion) is tipo, f"login con {codigo} ({que}) → {type(excepcion).__name__}")
-        c = Cliente(lambda m, u: _RespuestaFalsa({"errorCode": 0, "result": {}}))
-        comprobar(await falla(api.OmadaLocalClient._async_login(c), api.OmadaConnectionError),
-                  "login sin token: error de conexión claro")
+        # Lo que nunca debe ir en las peticiones: el secret en la URL de datos.
+        comprobar(all(SECRETO not in str(p) for p in ctrl.peticiones),
+                  "el Client Secret solo viaja al pedir el token")
+        await c.async_close()
 
     asyncio.run(recorrido())
 
@@ -417,21 +500,22 @@ async def _arrancar_hass(directorio: Path):
     return hass
 
 
-def _entrada_antigua():
-    """Una entrada como la de casa: dada de alta con el site por defecto."""
+def _entrada(version: int = 2):
+    """Una entrada como la de casa. La v1 es la de antes de la Open API
+    (usuario y contraseña); la 2, la de ahora. Ambas con el site por
+    defecto, que el controlador no tiene."""
     from types import MappingProxyType
 
     from homeassistant.config_entries import ConfigEntry
 
+    if version == 1:
+        data = {"host": "10.0.0.1", "port": 443, "username": "usuario", "password": "clave",
+                "site_name": "Default", "verify_ssl": False}
+    else:
+        data = {"url": "https://10.0.0.1", "omadac_id": OMADAC, "client_id": CLIENT_ID,
+                "client_secret": SECRETO, "site_name": "Default", "verify_ssl": False}
     return ConfigEntry(
-        data={
-            "host": "10.0.0.1",
-            "port": 443,
-            "username": "usuario",
-            "password": "clave",
-            "site_name": "Default",
-            "verify_ssl": False,
-        },
+        data=data,
         discovery_keys=MappingProxyType({}),
         domain=DOMINIO,
         minor_version=1,
@@ -440,7 +524,7 @@ def _entrada_antigua():
         subentries_data=None,
         title="Omada IP Groups (10.0.0.1)",
         unique_id="10.0.0.1:443:Default",
-        version=1,
+        version=version,
     )
 
 
@@ -459,19 +543,32 @@ async def _pulsar(hass, unique_id: str) -> None:
     await hass.async_block_till_done()
 
 
-async def _falla(coro) -> bool:
-    """True si la llamada da un HomeAssistantError (error claro para el usuario)."""
+async def _error(coro) -> str | None:
+    """El mensaje del HomeAssistantError que da la llamada (None si no falla)."""
     from homeassistant.exceptions import HomeAssistantError
 
     try:
         await coro
-    except HomeAssistantError:
-        return True
-    return False
+    except HomeAssistantError as err:
+        return str(err)
+    return None
+
+
+async def _falla(coro) -> bool:
+    """True si la llamada da un HomeAssistantError (error claro para el usuario)."""
+    return await _error(coro) is not None
 
 
 def _sesion_cerrada(cliente) -> bool:
     return cliente._session is None or cliente._session.closed
+
+
+async def _poner(hass, unique_id: str, valor: str, plataforma: str = "text") -> None:
+    servicio = "set_value" if plataforma in ("text", "number") else "select_option"
+    clave = "option" if plataforma == "select" else "value"
+    await hass.services.async_call(
+        plataforma, servicio, {"entity_id": _entidad(hass, plataforma, unique_id), clave: valor}, blocking=True
+    )
 
 
 async def _recorrido(directorio: Path) -> None:
@@ -484,23 +581,24 @@ async def _recorrido(directorio: Path) -> None:
     controlador = ControladorFalso()
     instalar_doble(controlador)
     import custom_components.omada_ipgroups as integracion
+    from custom_components.omada_ipgroups.api import EMPTY_GROUP_MESSAGE
 
     try:
         # ── Alta y avisos de HA ──
-        print("\n  · alta de una entrada existente")
-        entrada = _entrada_antigua()
+        print("\n  · alta de una entrada")
+        entrada = _entrada()
         await hass.config_entries.async_add(entrada)
         await hass.async_block_till_done()
         comprobar(entrada.state is ConfigEntryState.LOADED, f"la entrada carga ({entrada.state})")
         if entrada.state is not ConfigEntryState.LOADED:
             print("\n".join(registros.mensajes[-5:]))
+        comprobar(controlador.pedidos_token == ["client_credentials"],
+                  f"pide un solo token al arrancar ({controlador.pedidos_token})")
 
         via = registros.con("omada_ipgroups", "via_device")
         comprobar(not via, f"sin aviso de `via_device` obsoleto ({len(via)} avisos)")
         obsoletos = registros.con("omada_ipgroups", "deprecated")
         comprobar(not obsoletos, f"ningún otro aviso de obsoleto {obsoletos or ''}")
-        # HA 2026.12: DeviceInfo es una dataclass y tratarlo como diccionario
-        # (**info, keys(), info[...]) avisa y deja de funcionar en 2027.12.
         como_dict = registros.con("omada_ipgroups", "DeviceInfo")
         comprobar(not como_dict, f"no trata DeviceInfo como un diccionario {como_dict or ''}")
 
@@ -530,27 +628,25 @@ async def _recorrido(directorio: Path) -> None:
 
         # ── Añadir una IP desde las entidades, como en el panel ──
         print("\n  · añadir y quitar IPs desde las entidades")
-        ip = _entidad(hass, "text", f"{entrada.entry_id}_g1_new_ip")
-        desc = _entidad(hass, "text", f"{entrada.entry_id}_g1_new_ip_desc")
+        eid = entrada.entry_id
+        ip = _entidad(hass, "text", f"{eid}_g1_new_ip")
+        desc = _entidad(hass, "text", f"{eid}_g1_new_ip_desc")
         await hass.services.async_call("text", "set_value", {"entity_id": ip, "value": "10.0.0.21"}, blocking=True)
         await hass.services.async_call("text", "set_value", {"entity_id": desc, "value": "Portátil"}, blocking=True)
-        await hass.services.async_call(
-            "button", "press",
-            {"entity_id": _entidad(hass, "button", f"{entrada.entry_id}_g1_add_ip_button")},
-            blocking=True,
-        )
-        await hass.async_block_till_done()
+        await _pulsar(hass, f"{eid}_g1_add_ip_button")
         g1 = controlador.grupos["g1"]
         comprobar([e["ip"] for e in g1["ipList"]] == ["10.0.0.20", "10.0.0.21"], "la IP se añade al grupo")
         comprobar(g1["ipList"][1]["description"] == "Portátil", "con su descripción")
-        comprobar(g1["description"] == "Red de invitados",
-                  f"añadir una IP no borra la descripción del grupo ({g1['description']!r})")
+        comprobar(controlador.patches()[-1] == {"name": "Invitados", "type": 0, "ipList": [
+            {"ip": "10.0.0.20", "mask": 32, "description": "Tablet"},
+            {"ip": "10.0.0.21", "mask": 32, "description": "Portátil"}]},
+                  "el PATCH lleva el grupo entero (nombre, tipo y todas las IPs)")
         comprobar(hass.states.get(ip).state == "" and hass.states.get(desc).state == "",
                   "los campos se vacían tras añadir")
         comprobar(hass.states.get(sensor.entity_id).state == "2", "el sensor se refresca")
 
-        seleccion = _entidad(hass, "select", f"{entrada.entry_id}_g1_remove_ip_select")
-        quitar = _entidad(hass, "button", f"{entrada.entry_id}_g1_remove_ip_button")
+        seleccion = _entidad(hass, "select", f"{eid}_g1_remove_ip_select")
+        quitar = _entidad(hass, "button", f"{eid}_g1_remove_ip_button")
         comprobar(hass.states.get(seleccion).state == "unknown",
                   f"«IP a quitar» empieza sin ninguna IP elegida ({hass.states.get(seleccion).state!r})")
         comprobar(await _falla(hass.services.async_call("button", "press", {"entity_id": quitar}, blocking=True))
@@ -559,44 +655,98 @@ async def _recorrido(directorio: Path) -> None:
         await hass.services.async_call(
             "select", "select_option", {"entity_id": seleccion, "option": "10.0.0.20 (Tablet)"}, blocking=True
         )
-        await hass.services.async_call(
-            "button", "press",
-            {"entity_id": _entidad(hass, "button", f"{entrada.entry_id}_g1_remove_ip_button")},
-            blocking=True,
-        )
-        await hass.async_block_till_done()
+        await _pulsar(hass, f"{eid}_g1_remove_ip_button")
         comprobar([e["ip"] for e in g1["ipList"]] == ["10.0.0.21"], "quita la IP seleccionada, no otra")
         comprobar(hass.states.get(seleccion).state == "unknown",
                   f"después, «IP a quitar» se queda vacía en vez de saltar a otra IP "
                   f"({hass.states.get(seleccion).state!r})")
-        comprobar(g1["description"] == "Red de invitados", "quitar una IP tampoco borra la descripción")
+
+        # ── Grupos que no pueden quedar vacíos ──
+        print("\n  · Omada no admite grupos IP vacíos")
+        g2 = controlador.grupos["g2"]
+        patches = len(controlador.patches())
+        await _poner(hass, f"{eid}_g2_remove_ip_select", "10.0.0.70 (Consola)", "select")
+        mensaje = await _error(hass.services.async_call(
+            "button", "press", {"entity_id": _entidad(hass, "button", f"{eid}_g2_remove_ip_button")}, blocking=True))
+        comprobar(mensaje == EMPTY_GROUP_MESSAGE and len(g2["ipList"]) == 1
+                  and len(controlador.patches()) == patches,
+                  f"quitar la última IP: «{mensaje}», sin tocar el grupo ni mandar nada")
+        await _poner(hass, f"{eid}_g2_remove_ip_select", "10.0.0.70 (Consola)", "select")
+        mensaje = await _error(hass.services.async_call(
+            "button", "press", {"entity_id": _entidad(hass, "button", f"{eid}_g2_temp_remove_button")}, blocking=True))
+        fuera_g2 = hass.states.get(_entidad(hass, "sensor", f"{eid}_g2_temp_removed"))
+        comprobar(mensaje == EMPTY_GROUP_MESSAGE and len(g2["ipList"]) == 1 and fuera_g2.state == "0",
+                  "quitarla temporalmente tampoco: mismo aviso y nada apuntado")
+        mensaje = await _error(hass.services.async_call(
+            DOMINIO, "remove_ip", {"group_id": "g2", "ip": "10.0.0.70"}, blocking=True))
+        comprobar(mensaje == EMPTY_GROUP_MESSAGE and len(g2["ipList"]) == 1,
+                  "ni con el servicio remove_ip")
+
+        async def invalida(coro) -> bool:
+            # HA 2026.12 sustituye voluptuous por probatio: según qué se
+            # importó antes, el error es de uno u otro. Vale cualquier
+            # «Invalid» de validación de datos.
+            try:
+                await coro
+            except Exception as err:  # noqa: BLE001
+                return any(c.__name__ == "Invalid" for c in type(err).__mro__)
+            return False
+
+        comprobar(await invalida(hass.services.async_call(
+            DOMINIO, "create_group", {"name": "Vacío", "ips": []}, blocking=True)),
+                  "create_group sin IPs se rechaza antes de llegar al controlador")
+        comprobar(await invalida(hass.services.async_call(
+            DOMINIO, "update_group", {"group_id": "g1", "name": "Invitados", "ips": []}, blocking=True)),
+                  "update_group sin IPs, también")
+
+        # «Crear grupo» con su primera IP.
+        await _poner(hass, f"{eid}_new_group_name", "Laboratorio")
+        mensaje = await _error(hass.services.async_call(
+            "button", "press", {"entity_id": _entidad(hass, "button", f"{eid}_create_group_button")}, blocking=True))
+        comprobar(mensaje is not None and "IP del nuevo grupo" in mensaje
+                  and not any(g["name"] == "Laboratorio" for g in controlador.grupos.values()),
+                  f"«Crear grupo» sin IP: pide la primera IP y no crea nada ({mensaje})")
+        await _poner(hass, f"{eid}_new_group_ip", "10.0.0.999")
+        comprobar(await _falla(hass.services.async_call(
+            "button", "press", {"entity_id": _entidad(hass, "button", f"{eid}_create_group_button")}, blocking=True)),
+                  "con una IP mala, error claro")
+        await _poner(hass, f"{eid}_new_group_ip", "10.0.0.80")
+        await _poner(hass, f"{eid}_new_group_ip_desc", "Primera")
+        await _pulsar(hass, f"{eid}_create_group_button")
+        lab = next((g for g in controlador.grupos.values() if g["name"] == "Laboratorio"), None)
+        comprobar(lab is not None and lab["ipList"] == [{"ip": "10.0.0.80", "mask": 32, "description": "Primera"}],
+                  f"con nombre e IP, crea el grupo con esa IP ({lab and lab['ipList']})")
+        comprobar(all(hass.states.get(_entidad(hass, "text", f"{eid}_{s}")).state == ""
+                      for s in ("new_group_name", "new_group_ip", "new_group_ip_desc")),
+                  "y vacía los tres campos")
+        comprobar(lab is not None and registro.async_get_device_by_identifier(
+            (DOMINIO, f"{eid}_{lab['groupId']}"), eid) is not None,
+                  "el grupo nuevo aparece como dispositivo sin reiniciar")
 
         # ── Servicios ──
         print("\n  · servicios")
         await hass.services.async_call(
             DOMINIO, "create_group",
-            {"name": "Nuevo", "ips": [{"ip": "10.0.0.30"}, {"ip": "10.0.0.31"}, {"ip": "10.0.0.32"}]},
+            {"name": "Nuevo", "ips": [{"ip": "10.0.0.30"}, {"ip": "10.0.0.31", "description": "Uno"}, {"ip": "10.0.0.32"}]},
             blocking=True,
         )
         await hass.async_block_till_done()
         nuevo = next(g for g in controlador.grupos.values() if g["name"] == "Nuevo")
-        claves = [e["key"] for e in nuevo["ipList"]]
-        comprobar(len(set(claves)) == 3, f"cada IP de un grupo nuevo lleva su propio `key` {claves}")
-        comprobar(registro.async_get_device_by_identifier((DOMINIO, f"{entrada.entry_id}_{nuevo['groupId']}"), entrada.entry_id) is not None,
-                  "el grupo nuevo aparece como dispositivo sin reiniciar")
-
+        comprobar(nuevo["ipList"] == [{"ip": "10.0.0.30", "mask": 32}, {"ip": "10.0.0.31", "mask": 32, "description": "Uno"},
+                                      {"ip": "10.0.0.32", "mask": 32}],
+                  "create_group crea el grupo con sus IPs (sin `description` vacía)")
         await hass.services.async_call(
             DOMINIO, "update_group", {"group_id": "g1", "name": "Invitados", "ips": [{"ip": "10.0.0.22"}]},
             blocking=True,
         )
-        comprobar(g1["description"] == "Red de invitados",
-                  "update_group sin descripción conserva la que había")
+        comprobar(g1["ipList"] == [{"ip": "10.0.0.22", "mask": 32}], "update_group reemplaza la lista")
         await hass.services.async_call(
             DOMINIO, "update_group",
             {"group_id": "g1", "name": "Invitados", "ips": [{"ip": "10.0.0.22"}], "description": "Otra"},
             blocking=True,
         )
-        comprobar(g1["description"] == "Otra", "update_group con descripción la cambia")
+        comprobar(g1["ipList"] == [{"ip": "10.0.0.22", "mask": 32}] and "description" not in controlador.patches()[-1],
+                  "la descripción del grupo se ignora (en la Open API los grupos IP no tienen)")
 
         # ── Quitar una IP temporalmente (p. ej. dar Internet un rato) ──
         print("\n  · quitar una IP temporalmente")
@@ -604,7 +754,6 @@ async def _recorrido(directorio: Path) -> None:
 
         from custom_components.omada_ipgroups import temporal
 
-        eid = entrada.entry_id
         coord = entrada.runtime_data
         en_g1 = lambda: [e["ip"] for e in controlador.grupos["g1"]["ipList"]]  # noqa: E731
         fuera = lambda: hass.states.get(_entidad(hass, "sensor", f"{eid}_g1_temp_removed"))  # noqa: E731
@@ -615,7 +764,6 @@ async def _recorrido(directorio: Path) -> None:
         await hass.services.async_call(
             DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.0.40", "description": "Cámara"}, blocking=True
         )
-        await coord.async_refresh()
         await hass.services.async_call(
             "select", "select_option", {"entity_id": seleccion, "option": "10.0.0.40 (Cámara)"}, blocking=True
         )
@@ -624,8 +772,6 @@ async def _recorrido(directorio: Path) -> None:
         await _pulsar(hass, f"{eid}_g1_temp_remove_button")
         comprobar("10.0.0.40" not in en_g1() and "10.0.0.22" in en_g1(),
                   f"«Quitar temporalmente» saca solo la IP seleccionada ({en_g1()})")
-        # Lo que pasó en casa el 05/10: tras quitar la elegida, el desplegable
-        # saltaba a la primera del grupo y parecía que la quitada era esa.
         comprobar(hass.states.get(seleccion).state == "unknown",
                   f"el desplegable no salta a la primera IP del grupo ({hass.states.get(seleccion).state!r})")
         comprobar(await _falla(hass.services.async_call(
@@ -644,7 +790,7 @@ async def _recorrido(directorio: Path) -> None:
 
         await _pulsar(hass, f"{eid}_g1_restore_button")
         devuelta = next((e for e in controlador.grupos["g1"]["ipList"] if e["ip"] == "10.0.0.40"), {})
-        comprobar(devuelta.get("description") == "Cámara" and devuelta.get("mask") == 32,
+        comprobar(devuelta == {"ip": "10.0.0.40", "mask": 32, "description": "Cámara"},
                   f"«Volver a añadir» la devuelve tal como estaba ({devuelta})")
         comprobar(fuera().state == "0" and "10.0.0.40" not in fichero.read_text("utf-8"),
                   "y se borra el apunte")
@@ -682,8 +828,6 @@ async def _recorrido(directorio: Path) -> None:
         await hass.config_entries.async_reload(eid)
         await hass.async_block_till_done()
         coord = entrada.runtime_data
-        # El temporizador vencido se dispara en la siguiente vuelta del bucle,
-        # justo después de cargar la entrada.
         await asyncio.sleep(0.2)
         await hass.async_block_till_done()
         comprobar("10.0.0.40" in en_g1() and fuera().state == "0",
@@ -735,13 +879,10 @@ async def _recorrido(directorio: Path) -> None:
         await coord.async_refresh()
         await hass.async_block_till_done()
 
-
         # ── Concurrencia: dos cambios a la vez no se pisan ──
         print("\n  · dos cambios a la vez")
         controlador.retardo = 0.02
-        # Dos temporizadores que vencen juntos al arrancar (p. ej. tras un
-        # reinicio largo): antes, el segundo PATCH pisaba al primero y una de
-        # las dos IPs se quedaba fuera para siempre, con el apunte borrado.
+        await hass.services.async_call(DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.0.23"}, blocking=True)
         for una in ("10.0.0.22", "10.0.0.40"):
             await coord.temporales.async_remove("g1", una, 30)
             coord.temporales._data["g1"][una]["restore_at"] = (
@@ -822,17 +963,30 @@ async def _recorrido(directorio: Path) -> None:
                   and bool(registros.con("no válida", "10.0.0.51")),
                   "un `restore_at` roto no impide cargar: avisa y devuelve la IP")
 
+        # ── Token y controlador caído en marcha ──
+        print("\n  · token y controlador caído")
+        controlador.caducar_tokens()
+        antes = len(controlador.pedidos_token)
+        await coord.async_refresh()
+        comprobar(coord.last_update_success and controlador.pedidos_token[antes:] == ["refresh_token"],
+                  "token caducado: el sondeo lo renueva solo, sin errores")
+        controlador.caido = True
+        for _ in range(3):
+            await coord.async_refresh()
+        await hass.async_block_till_done()
+        sensor_g1 = _entidad(hass, "sensor", f"{eid}_g1")
+        comprobar(hass.states.get(sensor_g1).state == "unavailable",
+                  "controlador caído: las entidades pasan a no disponibles")
+        errores = registros.con("Error consultando grupos IP")
+        comprobar(len(errores) == 1, f"y avisa una sola vez, no en cada sondeo ({len(errores)})")
+        controlador.caido = False
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        comprobar(hass.states.get(sensor_g1).state not in ("unavailable", "unknown"),
+                  "cuando vuelve, las entidades vuelven a estar disponibles")
+
         # ── Validación de IPs en servicios y botones ──
         print("\n  · validación de IPs")
-        import voluptuous as vol
-
-        async def invalida(coro) -> bool:
-            try:
-                await coro
-            except vol.Invalid:
-                return True
-            return False
-
         await hass.services.async_call(
             DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.1.0/24", "description": "Red"}, blocking=True
         )
@@ -875,10 +1029,10 @@ async def _recorrido(directorio: Path) -> None:
         await coord.temporales.async_remove("g1", "10.0.0.40", 30)
         diag = await diagnostics.async_get_config_entry_diagnostics(hass, entrada)
         texto = json.dumps(diag, default=str)
-        comprobar(diag["entry"]["data"]["password"] == "**REDACTED**"
-                  and diag["entry"]["data"]["username"] == "**REDACTED**"
-                  and '"clave"' not in texto and '"usuario"' not in texto,
-                  "el diagnóstico tapa el usuario y la contraseña")
+        datos = diag["entry"]["data"]
+        comprobar(all(datos[k] == "**REDACTED**" for k in ("client_secret", "client_id", "omadac_id"))
+                  and SECRETO not in texto and OMADAC not in texto and CLIENT_ID not in texto,
+                  "el diagnóstico tapa el ID de Omada, el Client ID y el Client Secret")
         comprobar({g["groupId"] for g in diag["groups"]} >= {"g1", "g2"}
                   and diag["controller"]["site_name"] == "Casa"
                   and diag["temporarily_removed"]["g1"][0]["ip"] == "10.0.0.40",
@@ -894,25 +1048,26 @@ async def _recorrido(directorio: Path) -> None:
         sugeridos = {
             str(k): (k.description or {}).get("suggested_value") for k in flujo["data_schema"].schema
         }
-        comprobar(flujo.get("step_id") == "reconfigure" and sugeridos.get("host") == "10.0.0.1"
-                  and sugeridos.get("password") is None,
-                  f"el formulario sale relleno con los datos actuales, sin la contraseña {sugeridos}")
+        comprobar(flujo.get("step_id") == "reconfigure" and sugeridos.get("url") == "https://10.0.0.1"
+                  and sugeridos.get("client_id") == CLIENT_ID and sugeridos.get("client_secret") is None,
+                  "el formulario sale relleno con los datos actuales, sin el Client Secret")
         controlador.clave_mala = True
         mal = await hass.config_entries.flow.async_configure(
-            flujo["flow_id"], {"host": "10.0.0.5", "port": 443, "username": "usuario", "password": "otra"}
+            flujo["flow_id"], {"url": "https://10.0.0.5", "omadac_id": OMADAC, "client_id": CLIENT_ID,
+                               "client_secret": "otro"}
         )
-        comprobar(mal.get("errors") == {"base": "invalid_auth"}, "con una contraseña mala, avisa y no cambia nada")
+        comprobar(mal.get("errors") == {"base": "invalid_auth"}, "con credenciales malas, avisa y no cambia nada")
         controlador.clave_mala = False
         bien = await hass.config_entries.flow.async_configure(
-            flujo["flow_id"], {"host": "10.0.0.5", "port": 443, "username": "usuario"}
+            flujo["flow_id"], {"url": "10.0.0.5", "omadac_id": OMADAC, "client_id": CLIENT_ID}
         )
         await hass.async_block_till_done()
         coord = entrada.runtime_data
         ids_despues = {e.entity_id for e in er.async_entries_for_config_entry(er.async_get(hass), eid)}
-        comprobar(bien.get("reason") == "reconfigure_successful" and entrada.data["host"] == "10.0.0.5"
-                  and entrada.data["password"] == "clave" and entrada.unique_id == "10.0.0.5:443:Casa"
+        comprobar(bien.get("reason") == "reconfigure_successful" and entrada.data["url"] == "https://10.0.0.5"
+                  and entrada.data["client_secret"] == SECRETO and entrada.unique_id == "10.0.0.5:443:Casa"
                   and entrada.title == "Omada IP Groups (10.0.0.5)",
-                  "cambia la IP; con la contraseña vacía conserva la que había")
+                  "cambia la URL; con el Client Secret vacío conserva el que había")
         comprobar(entrada.state is ConfigEntryState.LOADED and ids_antes == ids_despues,
                   "se recarga sola y conserva todas las entidades")
         hub_nuevo = dr.async_get(hass).async_get_device_by_identifier((DOMINIO, eid), eid)
@@ -936,23 +1091,18 @@ async def _recorrido(directorio: Path) -> None:
 
         # ── Grupo borrado: su dispositivo se puede eliminar desde HA ──
         print("\n  · grupo borrado")
-        await hass.services.async_call(
-            "button", "press",
-            {"entity_id": _entidad(hass, "button", f"{entrada.entry_id}_g2_delete_group_button")},
-            blocking=True,
-        )
-        await hass.async_block_till_done()
+        await _pulsar(hass, f"{entrada.entry_id}_g2_delete_group_button")
         comprobar("g2" not in controlador.grupos, "el botón borra el grupo en el controlador")
-        quitar = getattr(integracion, "async_remove_config_entry_device", None)
+        quitar_dev = getattr(integracion, "async_remove_config_entry_device", None)
         dev_g2 = registro.async_get_device_by_identifier((DOMINIO, f"{entrada.entry_id}_g2"), entrada.entry_id)
         dev_g1 = registro.async_get_device_by_identifier((DOMINIO, f"{entrada.entry_id}_g1"), entrada.entry_id)
-        comprobar(quitar is not None and await quitar(hass, entrada, dev_g2),
+        comprobar(quitar_dev is not None and await quitar_dev(hass, entrada, dev_g2),
                   "el dispositivo de un grupo que ya no existe se puede eliminar")
-        comprobar(quitar is not None and not await quitar(hass, entrada, dev_g1)
-                  and not await quitar(hass, entrada, hub),
+        comprobar(quitar_dev is not None and not await quitar_dev(hass, entrada, dev_g1)
+                  and not await quitar_dev(hass, entrada, hub),
                   "el de un grupo vivo o el del controlador, no")
 
-        # ── Controlador caído al arrancar HA ──
+        # ── Fallos al arrancar ──
         print("\n  · fallos al arrancar")
         controlador.caido = True
         await hass.config_entries.async_reload(entrada.entry_id)
@@ -970,34 +1120,37 @@ async def _recorrido(directorio: Path) -> None:
         await hass.config_entries.async_reload(entrada.entry_id)
         await hass.async_block_till_done()
         comprobar(entrada.state is ConfigEntryState.SETUP_ERROR,
-                  f"contraseña mala → error, sin reintentos inútiles ({entrada.state})")
+                  f"credenciales rechazadas → error, sin reintentos inútiles ({entrada.state})")
         comprobar(_sesion_cerrada(controlador.clientes[-1]), "y tampoco deja la sesión abierta")
         reauth = [f for f in hass.config_entries.flow.async_progress_by_handler(DOMINIO)
                   if f["context"]["source"] == "reauth"]
         comprobar(len(reauth) == 1 and reauth[0]["step_id"] == "reauth_confirm",
-                  "HA pide el usuario y la contraseña nuevos")
+                  "HA pide los datos de la Open API otra vez")
         controlador.clave_mala = False
         if reauth:
             fin = await hass.config_entries.flow.async_configure(
-                reauth[0]["flow_id"], {"username": "usuario", "password": "nueva"}
+                reauth[0]["flow_id"],
+                {"url": "https://10.0.0.5", "omadac_id": OMADAC, "client_id": CLIENT_ID, "client_secret": SECRETO},
             )
             await hass.async_block_till_done()
-            comprobar(fin.get("reason") == "reauth_successful" and entrada.data["password"] == "nueva"
-                      and entrada.state is ConfigEntryState.LOADED,
-                      "al darlos, se guardan y la integración vuelve a cargar")
+            comprobar(fin.get("reason") == "reauth_successful" and entrada.state is ConfigEntryState.LOADED
+                      and entrada.unique_id == "10.0.0.5:443:Casa",
+                      "al darlos, la integración vuelve a cargar (misma entrada)")
 
         # ── Alta nueva por el formulario ──
         print("\n  · alta por el formulario")
         flujo = await hass.config_entries.flow.async_init(DOMINIO, context={"source": "user"})
         resultado = await hass.config_entries.flow.async_configure(
             flujo["flow_id"],
-            {"host": "10.0.0.9", "port": 443, "username": "u", "password": "p",
-             "site_name": "Default", "verify_ssl": False},
+            {"url": "10.0.0.9", "omadac_id": OMADAC, "client_id": CLIENT_ID, "client_secret": SECRETO,
+             "site_name": "", "verify_ssl": False},
         )
         await hass.async_block_till_done()
         comprobar(resultado.get("type") == "create_entry", f"el formulario crea la entrada ({resultado.get('type')})")
-        comprobar(resultado.get("result") is not None and resultado["result"].data["site_name"] == "Casa",
-                  "el formulario guarda el site que de verdad se usa")
+        nueva_data = resultado.get("result") and resultado["result"].data
+        comprobar(bool(nueva_data) and nueva_data["site_name"] == "Casa" and nueva_data["url"] == "https://10.0.0.9"
+                  and resultado["result"].title == "Omada IP Groups (10.0.0.9)",
+                  "guarda la URL completa y el site que de verdad se usa")
         comprobar(_sesion_cerrada(controlador.clientes[-2]), "la sesión de prueba del formulario se cierra")
 
         # ── Borrar la integración con una IP fuera ──
@@ -1016,10 +1169,55 @@ async def _recorrido(directorio: Path) -> None:
                   "avisa con una notificación de las IPs que se quedan fuera")
         comprobar(not fichero_nueva.exists(), "y borra su registro")
 
-        print("\n  · avisos de obsoleto en todo el recorrido")
-        # Cualquier report_usage de HA sobre la integración, lleve o no fecha de retirada.
+        print("\n  · secretos y avisos en todo el recorrido")
+        comprobar(not [m for m in registros.mensajes if SECRETO in m or OMADAC in m],
+                  "el registro de HA nunca muestra el Client Secret ni el ID de Omada")
         tardios = list(dict.fromkeys(registros.con("Detected that custom integration 'omada_ipgroups'")))
-        comprobar(not tardios, f"ninguno en todo el recorrido (altas, recargas, grupos nuevos y borrados) {tardios or ''}")
+        comprobar(not tardios, f"ningún aviso de HA sobre la integración en todo el recorrido {tardios or ''}")
+    finally:
+        await hass.async_stop(force=True)
+        logging.getLogger().removeHandler(registros)
+
+
+async def _recorrido_migracion(directorio: Path) -> None:
+    """Una entrada de la v1 (usuario y contraseña) pasa a la Open API sin
+    perder el entry_id, y por tanto sin perder sus entidades."""
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.helpers import entity_registry as er
+
+    registros = _Registros()
+    logging.getLogger().addHandler(registros)
+    hass = await _arrancar_hass(directorio)
+    controlador = ControladorFalso()
+    instalar_doble(controlador)
+    try:
+        entrada = _entrada(version=1)
+        await hass.config_entries.async_add(entrada)
+        await hass.async_block_till_done()
+        comprobar(entrada.version == 2 and entrada.data.get("url") == "https://10.0.0.1"
+                  and "password" not in entrada.data and "username" not in entrada.data,
+                  "la entrada v1 se migra: URL guardada, usuario y contraseña borrados")
+        comprobar(entrada.state is ConfigEntryState.SETUP_ERROR and controlador.pedidos_token == [],
+                  "sin credenciales de la Open API no arranca ni llama al controlador")
+        reauth = [f for f in hass.config_entries.flow.async_progress_by_handler(DOMINIO)
+                  if f["context"]["source"] == "reauth"]
+        comprobar(len(reauth) == 1, "y HA pide los datos con «Reautenticar»")
+        if reauth:
+            flujo = await hass.config_entries.flow.async_configure(reauth[0]["flow_id"])
+            sugeridos = {str(k): (k.description or {}).get("suggested_value")
+                         for k in flujo["data_schema"].schema}
+            comprobar(sugeridos.get("url") == "https://10.0.0.1",
+                      "el formulario sale con la URL del controlador ya puesta")
+            fin = await hass.config_entries.flow.async_configure(
+                reauth[0]["flow_id"],
+                {"url": "https://10.0.0.1", "omadac_id": OMADAC, "client_id": CLIENT_ID, "client_secret": SECRETO},
+            )
+            await hass.async_block_till_done()
+            comprobar(fin.get("reason") == "reauth_successful" and entrada.state is ConfigEntryState.LOADED,
+                      "con los datos de la Open API, carga")
+        unicos = {e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entrada.entry_id)}
+        comprobar(f"{entrada.entry_id}_g1" in unicos and entrada.unique_id == "10.0.0.1:443:Default",
+                  "misma entrada: los unique_id de las entidades no cambian")
     finally:
         await hass.async_stop(force=True)
         logging.getLogger().removeHandler(registros)
@@ -1032,14 +1230,16 @@ def test_home_assistant() -> None:
         comprobar(False, "Home Assistant instalado en el venv (hace falta para las pruebas)")
         return
 
-    print("\nIntegración en un Home Assistant real")
-    directorio = Path(tempfile.mkdtemp(prefix="omada_ipgroups_"))
-    try:
-        (directorio / "custom_components").mkdir()
-        (directorio / "custom_components" / DOMINIO).symlink_to(BASE)
-        asyncio.run(_recorrido(directorio))
-    finally:
-        shutil.rmtree(directorio, ignore_errors=True)
+    for titulo, recorrido in (("Integración en un Home Assistant real", _recorrido),
+                              ("Paso de la v1 (usuario y contraseña) a la Open API", _recorrido_migracion)):
+        print(f"\n{titulo}")
+        directorio = Path(tempfile.mkdtemp(prefix="omada_ipgroups_"))
+        try:
+            (directorio / "custom_components").mkdir()
+            (directorio / "custom_components" / DOMINIO).symlink_to(BASE)
+            asyncio.run(recorrido(directorio))
+        finally:
+            shutil.rmtree(directorio, ignore_errors=True)
 
 
 if __name__ == "__main__":
@@ -1053,7 +1253,7 @@ if __name__ == "__main__":
             print(f"  - {f}")
     else:
         print("Todo OK")
-    # os._exit y no sys.exit: con HA 2026.9.2 y el Python 3.14.7 del venv, el
+    # os._exit y no sys.exit: con HA 2026.9+ y el Python 3.14 del venv, el
     # intérprete da un segfault al cerrarse si hay cualquier entrada de
     # configuración cargada (lo mismo pasa en Integracion_Matriculas).
     sys.stdout.flush()

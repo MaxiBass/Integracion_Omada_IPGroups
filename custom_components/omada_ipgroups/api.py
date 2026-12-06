@@ -1,33 +1,31 @@
-"""Cliente para la Web API local (no-cloud) del controlador Omada.
+"""Cliente de la Open API oficial del controlador Omada (local, sin nube).
 
-Basado en peticiones capturadas directamente contra un OC220 (firmware 5.x)
-mediante las DevTools del navegador; sigue funcionando con la 6.3. Usa el
-mismo flujo que el panel web:
+Credencial: una aplicación del controlador en modo cliente («client
+credentials»), con un rol que pueda modificar la configuración de red del
+sitio. Nada de usuario y contraseña. Rutas, todas comprobadas el 07/12/2026
+contra un OC220 con firmware 6.3 (DECISIONES §13):
 
-    GET  /api/info                                     -> (opcional, "calentamiento" de sesión)
-    POST /api/v2/login                                  -> token + omadacId + cookie de sesión
-    GET  /{omadacId}/api/v2/sites                        -> resolver siteId por nombre
-    GET  /{omadacId}/api/v2/sites/{siteId}/setting/profiles/groups
-    POST /{omadacId}/api/v2/sites/{siteId}/setting/profiles/groups
-    PATCH  .../setting/profiles/groups/{type}/{groupId}
-    DELETE .../setting/profiles/groups/{type}/{groupId}
+    POST /openapi/authorize/token?grant_type=client_credentials   -> accessToken (2 h) + refreshToken
+    POST /openapi/authorize/token?grant_type=refresh_token        -> renovar (sin probar en real)
+    GET  /openapi/v1/{omadacId}/sites?page=1&pageSize=100          -> siteId por nombre
+    GET  /openapi/v1/{omadacId}/sites/{siteId}/profiles/groups/0   -> solo los grupos IP
+    POST /openapi/v1/{omadacId}/sites/{siteId}/profiles/groups     -> crea (result.id)
+    PATCH  .../profiles/groups/0/{groupId}                         -> modifica, conserva el id
+    DELETE .../profiles/groups/0/{groupId}                         -> borra
 
-Notas importantes:
-- El login (POST /api/v2/login) es el único endpoint que NO lleva el prefijo
-  /{omadacId}/ - es global al controlador. La propia respuesta trae el
-  omadacId a usar en el resto de peticiones.
-- Requiere un GET previo (a /api/info) antes del login para que el
-  controlador cree correctamente la sesión Java; sin él, el login devuelve
-  500 Internal Server Error.
-- El host suele ser una IP local, y aiohttp descarta por defecto las cookies
-  de hosts-IP salvo que se use CookieJar(unsafe=True) - imprescindible aquí.
-- El PATCH de edición reemplaza la lista de IPs COMPLETA, no es incremental.
-  Por eso add_ip/remove_ip primero leen el grupo actual y reenvían la lista
-  entera, con un candado para que dos cambios a la vez no se pisen.
-- Cada entrada de ipList lleva un "key" propio (epoch en ms observado en las
-  capturas). Se genera uno nuevo al añadir una IP.
-- El identificador de cada grupo viene en el campo "groupId" (no "id").
-- El certificado del controlador es autofirmado -> SSL verify desactivado por
+Lo que no es evidente:
+- Las respuestas son {"errorCode", "msg", "result"}; un errorCode distinto de
+  0 es un error aunque el HTTP sea 200.
+- El PATCH exige el grupo ENTERO (nombre, tipo y lista completa de IPs): uno
+  parcial lo rechaza con -1001 sin tocar nada. Por eso cada cambio lee el
+  grupo, lo modifica y lo reenvía, con un candado para que dos cambios a la
+  vez no se pisen.
+- Un grupo IP no puede quedarse vacío (-1001 «ipList should not be empty»):
+  se rechaza aquí antes de mandarlo, con un mensaje claro.
+- Una IP sin descripción se manda sin el campo `description` (vacío no vale:
+  la especificación pide 1-512 caracteres).
+- Los grupos IP no tienen descripción propia en la Open API.
+- El certificado del controlador es autofirmado: SSL sin verificar por
   defecto (configurable).
 """
 from __future__ import annotations
@@ -36,8 +34,8 @@ import asyncio
 from collections.abc import Callable
 import logging
 import time
-import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -52,15 +50,18 @@ REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 # Lo que puede fallar al hablar con el controlador: red o tiempo agotado.
 _NETWORK_ERRORS = (aiohttp.ClientError, TimeoutError)
 
-# errorCode del controlador que significan «la sesión ya no vale» (caducada,
-# controlador reiniciado...): solo con estos se rehace el login y se repite.
-# -1200 = «You have been logged out of the controller». Cualquier otro
-# errorCode es un rechazo de la petición (grupo en uso por una ACL, nombre
-# repetido, IP inválida...) y repetirla no sirve de nada. Ver DECISIONES §11.
-SESSION_ERROR_CODES = frozenset({-1200})
-# Usuario o contraseña incorrectos en el login (igual que en
-# tplink-omada-client, la librería de la integración oficial de HA).
-BAD_CREDENTIALS_CODES = frozenset({-30109})
+# El token dura 2 h (expiresIn); se renueva 5 min antes de que caduque.
+TOKEN_MARGIN = 300
+
+# errorCode de la Open API que significan «el token ya no vale»: se pide uno
+# nuevo y se repite la petición una vez. Cualquier otro errorCode es un
+# rechazo de la petición (grupo en uso por una ACL, nombre repetido, IP no
+# válida...) y repetirla no sirve de nada.
+TOKEN_ERROR_CODES = frozenset({-44112, -44113})
+# Al pedir el token: client id o secret no válidos (-44106), u omadacId u
+# otro parámetro no válido (-44116). Son datos mal puestos, no un fallo
+# pasajero: HA pide los datos otra vez.
+BAD_CREDENTIALS_CODES = frozenset({-44106, -44116})
 
 # Peticiones que se pueden repetir tras un fallo de red sin riesgo: leer, y
 # el PATCH, que reemplaza el grupo entero (mandarlo dos veces deja lo mismo).
@@ -68,13 +69,15 @@ BAD_CREDENTIALS_CODES = frozenset({-30109})
 # aunque el primero hubiera borrado el grupo.
 _IDEMPOTENT_METHODS = frozenset({"GET", "PATCH"})
 
+EMPTY_GROUP_MESSAGE = "No se puede dejar un grupo vacío: bórralo o añade otra IP antes"
+
 
 class OmadaApiError(Exception):
     """Error genérico devuelto por la API de Omada."""
 
 
 class OmadaAuthError(OmadaApiError):
-    """Usuario o contraseña incorrectos."""
+    """Credenciales de la Open API (omadacId, client id o secret) no válidas."""
 
 
 class OmadaConnectionError(OmadaApiError):
@@ -85,50 +88,68 @@ class OmadaGroupNotFoundError(OmadaApiError):
     """El grupo pedido no existe (o ya no) en el controlador."""
 
 
-class _OmadaSessionExpired(OmadaApiError):
-    """La sesión ya no vale: hay que rehacer el login (uso interno)."""
+class OmadaEmptyGroupError(OmadaApiError):
+    """El cambio dejaría un grupo IP sin ninguna IP, y Omada no lo admite."""
 
 
-class OmadaLocalClient:
-    """Cliente async para gestionar Grupos IP en un controlador Omada local."""
+class _OmadaTokenExpired(OmadaApiError):
+    """El token ya no vale: hay que pedir otro (uso interno)."""
+
+
+def normalize_url(url: str) -> str:
+    """'10.0.0.2' o 'https://10.0.0.2:443/' -> 'https://10.0.0.2:443'."""
+    text = url.strip().rstrip("/")
+    if "://" not in text:
+        text = f"https://{text}"
+    return text
+
+
+def url_host_port(url: str) -> tuple[str, int]:
+    """Host y puerto de la URL del controlador (443 si no lo lleva)."""
+    parts = urlsplit(normalize_url(url))
+    return parts.hostname or "", parts.port or 443
+
+
+class OmadaOpenApiClient:
+    """Cliente async para gestionar los grupos IP de un controlador Omada."""
 
     def __init__(
         self,
-        host: str,
-        port: int,
-        username: str,
-        password: str,
+        url: str,
+        omadac_id: str,
+        client_id: str,
+        client_secret: str,
         site_name: str,
         verify_ssl: bool = False,
         session_factory: Callable[[], aiohttp.ClientSession] | None = None,
     ) -> None:
-        self._host = host
-        self._port = port
-        self._username = username
-        self._password = password
+        self._base_url = normalize_url(url)
+        self._omadac_id = omadac_id
+        self._client_id = client_id
+        self._client_secret = client_secret
         self._site_name = site_name
         self._verify_ssl = verify_ssl
 
-        self._base_url = f"https://{host}:{port}"
-        self._omadac_id: str | None = None
         self._site_id: str | None = None
         self._resolved_site_name: str | None = None
-        self._token: str | None = None
+
+        self._access_token: str | None = None
+        self._refresh_token: str | None = None
+        self._token_expires = 0.0  # time.monotonic() en que caduca
 
         self._session_factory = session_factory or self._new_session
         self._session: aiohttp.ClientSession | None = None
-        self._terminal_uuid = str(uuid.uuid4())
 
         # Cambios de grupo (leer + PATCH): de uno en uno. El PATCH reemplaza
         # el grupo entero, así que dos a la vez (dos temporizadores que vencen
-        # juntos, dos servicios) hacían que el último pisara al otro.
+        # juntos, dos servicios) harían que el último pisara al otro.
         self._write_lock = asyncio.Lock()
-        # Reconexión: de una en una. Sin él, varias peticiones que fallaban a
-        # la vez reconectaban cada una y se cerraban la sesión entre ellas.
-        self._session_lock = asyncio.Lock()
-        # Sube en cada reconexión: si al ir a reconectar ya ha cambiado, otra
+        # Pedir token: de uno en uno, para que varias peticiones con el token
+        # caducado no pidan cada una el suyo.
+        self._token_lock = asyncio.Lock()
+        # Sube con cada token nuevo: si al ir a renovarlo ya ha cambiado, otra
         # petición lo ha hecho entretanto y basta con repetir.
-        self._generation = 0
+        self._token_generation = 0
 
     @property
     def site_name(self) -> str | None:
@@ -137,136 +158,121 @@ class OmadaLocalClient:
 
     def _new_session(self) -> aiohttp.ClientSession:
         connector = aiohttp.TCPConnector(ssl=self._verify_ssl)
-        # OJO: aiohttp descarta por defecto las cookies cuando el host es
-        # una IP en vez de un dominio ("unsafe" host). El controlador es
-        # local (192.168.x.x) y su cookie de sesión es imprescindible
-        # para el login, así que forzamos el jar en modo unsafe.
-        cookie_jar = aiohttp.CookieJar(unsafe=True)
-        return aiohttp.ClientSession(
-            connector=connector, cookie_jar=cookie_jar, timeout=REQUEST_TIMEOUT
-        )
+        return aiohttp.ClientSession(connector=connector, timeout=REQUEST_TIMEOUT)
 
     async def async_setup(self) -> None:
-        """Inicializa sesión HTTP, hace login y resuelve el site id."""
+        """Abre la sesión HTTP, pide el token y resuelve el site."""
         if self._session is None:
             self._session = self._session_factory()
-        # Un GET previo (como hace el navegador al cargar la página antes de
-        # loguearse) parece necesario para que el controlador cree la sesión
-        # Java correctamente - sin esto el login devuelve 500.
-        await self._async_warm_up_session()
-        await self._async_login()
+        await self._async_ensure_token()
         await self._async_resolve_site_id()
-
-    async def _async_warm_up_session(self) -> None:
-        try:
-            async with self._session.get(f"{self._base_url}/api/info", ssl=self._verify_ssl) as resp:
-                await resp.read()
-        except _NETWORK_ERRORS as err:
-            raise OmadaConnectionError(f"No se pudo conectar a {self._base_url}: {err}") from err
 
     async def async_close(self) -> None:
         """Cierra la sesión HTTP."""
         if self._session is not None:
             await self._session.close()
 
-    async def _async_reconnect(self, failed_generation: int) -> None:
-        """Reconecta desde cero: nueva sesión + login + resolución de site.
+    # ------------------------------------------------------------------
+    # Token
+    # ------------------------------------------------------------------
 
-        Se usa para recuperarse solo cuando la sesión deja de valer o la red
-        falla, sin que haga falta recargar la integración a mano. Solo una
-        vez por petición fallida (ver _async_request), para no entrar en
-        bucle si el controlador sigue inalcanzable, y de una en una: si otra
-        petición ya reconectó mientras esta esperaba, no se repite.
+    async def _async_ensure_token(self, failed_generation: int | None = None) -> None:
+        """Deja un token válido: el que hay, uno renovado o uno nuevo.
+
+        Con `failed_generation`, el token de esa generación ha sido rechazado
+        y hay que cambiarlo aunque no haya caducado (salvo que otra petición
+        ya lo haya cambiado mientras esta esperaba).
         """
-        async with self._session_lock:
-            if self._generation != failed_generation:
+        async with self._token_lock:
+            if failed_generation is not None:
+                if self._token_generation != failed_generation:
+                    return
+            elif self._access_token and time.monotonic() < self._token_expires - TOKEN_MARGIN:
                 return
-            if self._session is not None:
-                await self._session.close()
-            self._session = self._session_factory()
-            await self._async_warm_up_session()
-            await self._async_login()
-            await self._async_resolve_site_id()
-            self._generation += 1
 
-    # ------------------------------------------------------------------
-    # Autenticación
-    # ------------------------------------------------------------------
+            if self._refresh_token:
+                try:
+                    await self._async_fetch_token(
+                        "refresh_token", {"refresh_token": self._refresh_token}
+                    )
+                    return
+                except OmadaApiError as err:
+                    # El refresh token es de un solo uso y dura 14 días; si
+                    # no vale, se pide uno nuevo con las credenciales.
+                    _LOGGER.debug("No se pudo renovar el token (%s); se pide uno nuevo", err)
+                    self._refresh_token = None
+            await self._async_fetch_token("client_credentials", {})
 
-    async def _async_login(self) -> None:
-        # OJO: a diferencia de los endpoints de sites/grupos, el login NO lleva
-        # el prefijo /{omadacId}/ - es un endpoint global del controlador.
-        # La propia respuesta del login trae el omadacId, así que no hace
-        # falta consultar /api/info por separado.
-        url = f"{self._base_url}/api/v2/login"
-        payload = {
-            "username": self._username,
-            "password": self._password,
-            "terminalUUID": self._terminal_uuid,
-        }
+    async def _async_fetch_token(self, grant_type: str, extra_params: dict[str, str]) -> None:
+        url = f"{self._base_url}/openapi/authorize/token"
+        credentials = {"client_id": self._client_id, "client_secret": self._client_secret}
+        if grant_type == "client_credentials":
+            params = {"grant_type": grant_type}
+            body: dict[str, str] = {"omadacId": self._omadac_id, **credentials}
+        else:
+            # La documentación pone client_id y client_secret en el cuerpo,
+            # pero su ejemplo los lleva en la URL: van en los dos sitios.
+            params = {"grant_type": grant_type, **extra_params, **credentials}
+            body = credentials
         try:
-            async with self._session.post(
-                url,
-                json=payload,
-                ssl=self._verify_ssl,
-                headers={
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Content-Type": "application/json;charset=UTF-8",
-                },
+            async with self._session.request(
+                "POST", url, params=params, json=body, ssl=self._verify_ssl
             ) as resp:
-                data = await resp.json(content_type=None)
-        except (*_NETWORK_ERRORS, ValueError) as err:
-            # ValueError: no es JSON (la página de error HTML de un 500).
-            raise OmadaConnectionError(f"No se pudo conectar a {url}: {err}") from err
+                status = resp.status
+                try:
+                    data = await resp.json(content_type=None)
+                except ValueError as err:
+                    raise OmadaConnectionError(f"HTTP {status} al pedir el token") from err
+        except _NETWORK_ERRORS as err:
+            raise OmadaConnectionError(
+                f"No se pudo conectar a {self._base_url}: {self._safe(str(err))}"
+            ) from err
 
-        if not isinstance(data, dict):
-            raise OmadaConnectionError(f"Respuesta inesperada al login: {str(data)[:200]}")
-        error_code = data.get("errorCode")
+        if not isinstance(data, dict) or "errorCode" not in data:
+            raise OmadaConnectionError(f"Respuesta inesperada al pedir el token (HTTP {status})")
+        error_code = data["errorCode"]
         if error_code in BAD_CREDENTIALS_CODES:
-            raise OmadaAuthError(data.get("msg") or "Usuario o contraseña incorrectos")
+            raise OmadaAuthError(data.get("msg") or "Credenciales de la Open API no válidas")
         if error_code != 0:
-            # Cualquier otro rechazo (controlador arrancando, demasiados
-            # intentos...) no es una contraseña mala: se reintenta, sin pedir
-            # los datos otra vez.
-            raise OmadaConnectionError(f"Login rechazado [{error_code}] {data.get('msg')}")
+            raise OmadaConnectionError(f"Token rechazado [{error_code}] {data.get('msg')}")
         result = data.get("result")
-        if not isinstance(result, dict) or "token" not in result or "omadacId" not in result:
-            raise OmadaConnectionError("El login no devolvió token ni omadacId")
-        self._token = result["token"]
-        self._omadac_id = result["omadacId"]
+        if not isinstance(result, dict) or not result.get("accessToken"):
+            raise OmadaConnectionError("El controlador no devolvió ningún token")
 
-    async def _async_resolve_site_id(self, _retry: bool = False) -> None:
-        result = await self._async_request(
-            "GET",
-            f"/{self._omadac_id}/api/v2/sites",
-            params={"currentPage": 1, "currentPageSize": 1000},
-            _retry=_retry,
-        )
-        sites = result.get("data", []) if isinstance(result, dict) else result
-        if not isinstance(sites, list) or not sites:
-            raise OmadaApiError("El controlador no devolvió ningún site")
-
-        match = next((s for s in sites if s.get("name") == self._site_name), None)
-        if match is None:
-            _LOGGER.warning(
-                "Site '%s' no encontrado, usando el primero disponible ('%s')",
-                self._site_name,
-                sites[0].get("name"),
-            )
-            match = sites[0]
-        self._site_id = match["id"]
-        self._resolved_site_name = match.get("name")
+        self._access_token = result["accessToken"]
+        self._refresh_token = result.get("refreshToken")
+        try:
+            expires_in = float(result.get("expiresIn") or 7200)
+        except (TypeError, ValueError):
+            expires_in = 7200.0
+        self._token_expires = time.monotonic() + expires_in
+        self._token_generation += 1
 
     # ------------------------------------------------------------------
     # Núcleo de peticiones
     # ------------------------------------------------------------------
 
-    def _headers(self) -> dict[str, str]:
-        return {
-            "Csrf-Token": self._token or "",
-            "Content-Type": "application/json;charset=UTF-8",
-        }
+    async def _async_resolve_site_id(self) -> None:
+        result = await self._async_request(
+            "GET", f"/openapi/v1/{self._omadac_id}/sites", params={"page": 1, "pageSize": 100}
+        )
+        sites = result.get("data") if isinstance(result, dict) else result
+        if not isinstance(sites, list) or not sites:
+            raise OmadaApiError("El controlador no devolvió ningún site")
+
+        match = next((s for s in sites if s.get("name") == self._site_name), None)
+        if match is None:
+            if self._site_name:
+                _LOGGER.warning(
+                    "Site '%s' no encontrado, usando el primero disponible ('%s')",
+                    self._site_name,
+                    sites[0].get("name"),
+                )
+            match = sites[0]
+        self._site_id = match.get("siteId") or match.get("id")
+        self._resolved_site_name = match.get("name")
+        if not self._site_id:
+            raise OmadaApiError("El site no trae siteId")
 
     async def _async_request(
         self,
@@ -276,25 +282,26 @@ class OmadaLocalClient:
         params: dict[str, Any] | None = None,
         _retry: bool = True,
     ) -> Any:
-        """Hace una petición; si la sesión caducó, reconecta y la repite una vez.
+        """Hace una petición; con el token caducado pide otro y la repite una vez.
 
         Tras un fallo de red solo se repiten GET y PATCH (ver
         _IDEMPOTENT_METHODS). Un rechazo del controlador no se repite.
         """
-        generation = self._generation
+        await self._async_ensure_token()
+        generation = self._token_generation
         try:
             return await self._async_send(method, path, json_body, params)
-        except _OmadaSessionExpired as err:
+        except _OmadaTokenExpired as err:
             if not _retry:
-                raise OmadaApiError(f"Sesión rechazada tras reconectar: {err}") from err
-            _LOGGER.debug("Sesión caducada (%s), reconectando y repitiendo", err)
+                raise OmadaApiError(f"Token rechazado tras renovarlo: {err}") from err
+            _LOGGER.debug("Token rechazado (%s), se pide otro y se repite", err)
+            await self._async_ensure_token(failed_generation=generation)
         except OmadaConnectionError as err:
             if not _retry or method not in _IDEMPOTENT_METHODS:
                 raise
             _LOGGER.warning(
-                "Fallo de red hablando con el controlador Omada (%s), reconectando...", err
+                "Fallo de red hablando con el controlador Omada (%s), se repite una vez", err
             )
-        await self._async_reconnect(generation)
         return await self._async_request(
             method, path, json_body=json_body, params=params, _retry=False
         )
@@ -307,47 +314,49 @@ class OmadaLocalClient:
         params: dict[str, Any] | None,
     ) -> Any:
         """Una petición, sin reintentos. Devuelve `result` de la respuesta."""
-        url = f"{self._base_url}{path}"
-        req_params = dict(params or {})
-        req_params["token"] = self._token
-
         try:
             async with self._session.request(
                 method,
-                url,
-                params=req_params,
+                f"{self._base_url}{path}",
+                params=params,
                 json=json_body,
-                headers=self._headers(),
+                headers={"Authorization": f"AccessToken={self._access_token}"},
                 ssl=self._verify_ssl,
             ) as resp:
                 status = resp.status
-                if status in (401, 403):
-                    raise _OmadaSessionExpired(f"HTTP {status}")
+                if status == 401:
+                    raise _OmadaTokenExpired("HTTP 401")
                 try:
                     data = await resp.json(content_type=None)
                 except ValueError as err:
-                    if status == 200:
-                        # Con la sesión caducada, el controlador contesta
-                        # «200» con la página de login en HTML.
-                        raise _OmadaSessionExpired("respuesta no JSON") from err
-                    raise OmadaConnectionError(f"HTTP {status} en {method} {path}") from err
+                    raise OmadaConnectionError(
+                        f"HTTP {status} en {method} {self._safe(path)}"
+                    ) from err
         except _NETWORK_ERRORS as err:
-            raise OmadaConnectionError(f"Error de red en {method} {path}: {err}") from err
+            raise OmadaConnectionError(
+                f"Error de red en {method} {self._safe(path)}: {self._safe(str(err))}"
+            ) from err
 
         if not isinstance(data, dict) or "errorCode" not in data:
-            raise OmadaApiError(f"Respuesta inesperada en {method} {path}: {str(data)[:200]}")
+            raise OmadaApiError(
+                f"Respuesta inesperada en {method} {self._safe(path)}: {self._safe(str(data)[:200])}"
+            )
         error_code = data["errorCode"]
-        if error_code in SESSION_ERROR_CODES:
-            raise _OmadaSessionExpired(f"[{error_code}] {data.get('msg')}")
+        if error_code in TOKEN_ERROR_CODES:
+            raise _OmadaTokenExpired(f"[{error_code}] {data.get('msg')}")
         if error_code != 0:
             raise OmadaApiError(f"[{error_code}] {data.get('msg')}")
         # Las lecturas traen siempre `result`; las escrituras pueden no traerlo.
         if method == "GET" and "result" not in data:
-            raise OmadaApiError(f"Respuesta sin `result` en {method} {path}")
+            raise OmadaApiError(f"Respuesta sin `result` en {method} {self._safe(path)}")
         return data.get("result")
 
+    def _safe(self, path: str) -> str:
+        """La ruta para mensajes de error y registro: sin el omadacId."""
+        return path.replace(self._omadac_id, "{omadacId}") if self._omadac_id else path
+
     def _groups_path(self, suffix: str = "") -> str:
-        return f"/{self._omadac_id}/api/v2/sites/{self._site_id}/setting/profiles/groups{suffix}"
+        return f"/openapi/v1/{self._omadac_id}/sites/{self._site_id}/profiles/groups{suffix}"
 
     # ------------------------------------------------------------------
     # Grupos IP
@@ -355,7 +364,7 @@ class OmadaLocalClient:
 
     async def async_get_ip_groups(self) -> list[dict[str, Any]]:
         """Devuelve todos los grupos de tipo IP del site configurado."""
-        result = await self._async_request("GET", self._groups_path())
+        result = await self._async_request("GET", self._groups_path(f"/{GROUP_TYPE_IP}"))
         groups = result.get("data", result) if isinstance(result, dict) else result
         if not isinstance(groups, list):
             raise OmadaApiError(f"Lista de grupos inesperada: {str(groups)[:200]}")
@@ -377,12 +386,13 @@ class OmadaLocalClient:
         ip_list: list[dict[str, Any]],
         description: str = "",
     ) -> Any:
-        """Crea un grupo IP nuevo.
+        """Crea un grupo IP nuevo con al menos una IP.
 
         ip_list: lista de dicts con al menos "ip", opcionalmente "mask" (32
-        por defecto) y "description".
+        por defecto) y "description". `description` del grupo se ignora: en
+        la Open API los grupos IP no tienen.
         """
-        payload = self._build_group_payload(name, ip_list, description)
+        payload = self._build_group_payload(name, ip_list)
         async with self._write_lock:
             return await self._async_request("POST", self._groups_path(), json_body=payload)
 
@@ -393,16 +403,13 @@ class OmadaLocalClient:
         ip_list: list[dict[str, Any]],
         description: str | None = None,
     ) -> Any:
-        """Reemplaza el contenido completo de un grupo IP existente.
+        """Reemplaza el nombre y la lista completa de IPs de un grupo existente.
 
-        Sin `description` se conserva la que tenga el grupo: el PATCH
-        reemplaza el grupo entero, y mandarla vacía la borraría.
+        `description` se ignora: en la Open API los grupos IP no tienen.
         """
+        payload = self._build_group_payload(name, ip_list)
         async with self._write_lock:
-            if description is None:
-                group = await self.async_get_ip_group(group_id)
-                description = group.get("description") or ""
-            return await self._async_patch_group(group_id, name, ip_list, description)
+            return await self._async_patch_group(group_id, payload)
 
     async def async_delete_ip_group(self, group_id: str) -> Any:
         async with self._write_lock:
@@ -413,7 +420,7 @@ class OmadaLocalClient:
     async def async_add_ip(
         self, group_id: str, ip: str, mask: int = 32, description: str = ""
     ) -> Any:
-        """Añade una IP a un grupo existente (lee + reenvía la lista completa)."""
+        """Añade una IP a un grupo existente (lee + reenvía el grupo entero)."""
         async with self._write_lock:
             group = await self.async_get_ip_group(group_id)
             ip_list = list(group.get("ipList") or [])
@@ -422,73 +429,43 @@ class OmadaLocalClient:
                 _LOGGER.debug("La IP %s ya está en el grupo %s, no se duplica", ip, group_id)
                 return group
 
-            ip_list.append(
-                {
-                    "ip": ip,
-                    "mask": mask,
-                    "description": description,
-                    "key": int(time.time() * 1000),
-                }
-            )
+            ip_list.append({"ip": ip, "mask": mask, "description": description})
             return await self._async_patch_group(
-                group_id, group["name"], ip_list, group.get("description") or ""
+                group_id, self._build_group_payload(group["name"], ip_list)
             )
 
     async def async_remove_ip(self, group_id: str, ip: str) -> Any:
-        """Quita una IP de un grupo existente (lee + reenvía la lista completa)."""
+        """Quita una IP de un grupo existente (lee + reenvía el grupo entero).
+
+        Si era la última, no se toca nada: Omada no admite grupos IP vacíos.
+        """
         async with self._write_lock:
             group = await self.async_get_ip_group(group_id)
-            ip_list = [entry for entry in (group.get("ipList") or []) if entry.get("ip") != ip]
+            current = group.get("ipList") or []
+            ip_list = [entry for entry in current if entry.get("ip") != ip]
+            if len(ip_list) == len(current):
+                _LOGGER.debug("La IP %s no está en el grupo %s: nada que quitar", ip, group_id)
+                return group
             return await self._async_patch_group(
-                group_id, group["name"], ip_list, group.get("description") or ""
+                group_id, self._build_group_payload(group["name"], ip_list)
             )
 
-    async def _async_patch_group(
-        self, group_id: str, name: str, ip_list: list[dict[str, Any]], description: str
-    ) -> Any:
+    async def _async_patch_group(self, group_id: str, payload: dict[str, Any]) -> Any:
         """El PATCH en sí; quien llama ya tiene self._write_lock."""
-        payload = self._build_group_payload(name, ip_list, description)
-        payload["resource"] = 0
         return await self._async_request(
-            "PATCH",
-            self._groups_path(f"/{GROUP_TYPE_IP}/{group_id}"),
-            json_body=payload,
+            "PATCH", self._groups_path(f"/{GROUP_TYPE_IP}/{group_id}"), json_body=payload
         )
 
     @staticmethod
-    def _build_group_payload(
-        name: str, ip_list: list[dict[str, Any]], description: str
-    ) -> dict[str, Any]:
-        # Las entradas nuevas necesitan cada una su propio "key": con el mismo
-        # milisegundo para todas, las de un grupo creado de una vez salían
-        # repetidas.
-        new_key = int(time.time() * 1000)
+    def _build_group_payload(name: str, ip_list: list[dict[str, Any]]) -> dict[str, Any]:
+        """El grupo entero, como lo pide la Open API para crear y modificar."""
+        if not ip_list:
+            raise OmadaEmptyGroupError(EMPTY_GROUP_MESSAGE)
         normalized = []
         for entry in ip_list:
-            item = {
-                "ip": entry["ip"],
-                "mask": entry.get("mask", 32),
-                "description": entry.get("description", ""),
-            }
-            if "key" in entry:
-                item["key"] = entry["key"]
-            else:
-                item["key"] = new_key
-                new_key += 1
+            item: dict[str, Any] = {"ip": entry["ip"], "mask": entry.get("mask", 32)}
+            # Sin descripción, sin el campo: vacía no la admite.
+            if entry.get("description"):
+                item["description"] = entry["description"]
             normalized.append(item)
-
-        return {
-            "name": name,
-            "type": GROUP_TYPE_IP,
-            "ipList": normalized,
-            "ipv6List": None,
-            "macAddressList": None,
-            "portList": None,
-            "countryList": None,
-            "description": description,
-            "portType": None,
-            "portMaskList": None,
-            "domainNamePort": None,
-            "ouiList": None,
-            "count": len(normalized),
-        }
+        return {"name": name, "type": GROUP_TYPE_IP, "ipList": normalized}

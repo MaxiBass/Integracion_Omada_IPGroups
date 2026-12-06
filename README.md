@@ -1,9 +1,10 @@
 # Integracion_Omada_IPGroups
 
 Integración custom de Home Assistant para gestionar los **grupos IP** de un
-controlador **TP-Link Omada local** (probado con un OC220, firmware 5.x): ver
+controlador **TP-Link Omada local** (probado con un OC220, firmware 6.3): ver
 qué IPs tiene cada grupo, y añadir, quitar, crear o borrar grupos desde HA.
-Habla con la API web local del controlador; no usa la nube de TP-Link.
+Usa la **Open API oficial** del controlador local, con una aplicación en modo
+cliente (sin usuario ni contraseña); no usa la nube de TP-Link.
 
 Sirve, por ejemplo, para cortar Internet a un dispositivo desde HA: si una
 regla ACL de Omada bloquea un grupo IP, meter o sacar la IP del grupo es
@@ -27,8 +28,10 @@ Historial de decisiones y de la revisión: [`docs/DECISIONES.md`](docs/DECISIONE
     «Volver a añadir» y el sensor «Quitadas temporalmente», con cuándo
     vuelve cada IP,
   - el botón «Borrar este grupo».
-- En el dispositivo del controlador: el campo «Nombre del nuevo grupo» y el
-  botón «Crear grupo».
+- En el dispositivo del controlador: los campos «Nombre del nuevo grupo»,
+  «IP del nuevo grupo» y «Descripción de esa IP», y el botón «Crear grupo».
+  Omada no admite grupos IP vacíos: un grupo se crea con su primera IP, y la
+  última IP de un grupo no se puede quitar (hay que borrar el grupo).
 - Servicios `omada_ipgroups.create_group`, `update_group`, `delete_group`,
   `add_ip`, `remove_ip`, `remove_ip_temporarily` y `restore_ips`, para
   automatizaciones. Las IPs son IPv4 y admiten CIDR («10.0.0.0/24»); una IP
@@ -38,12 +41,12 @@ Solo gestiona grupos de tipo IP; los de MAC, puertos o países se ignoran.
 
 Además, en la ficha de la integración (Ajustes → Dispositivos y servicios):
 
-- **Reconfigurar**: cambia la IP, el puerto, el usuario, la contraseña o el
-  site sin borrar la integración ni perder sus entidades.
-- Si el controlador deja de aceptar la contraseña, HA avisa y la pide de
+- **Reconfigurar**: cambia la URL, las credenciales de la Open API o el site
+  sin borrar la integración ni perder sus entidades.
+- Si el controlador deja de aceptar las credenciales, HA avisa y las pide de
   nuevo, sin tener que borrar nada.
 - **Descargar diagnóstico**: los grupos tal como los devuelve el controlador,
-  sin el usuario ni la contraseña.
+  sin el ID de Omada ni las credenciales.
 
 ## Instalación vía HACS
 
@@ -52,15 +55,25 @@ Además, en la ficha de la integración (Ajustes → Dispositivos y servicios):
    **Integración**.
 3. Instalar **Omada IP Groups** desde HACS.
 4. Reiniciar Home Assistant.
-5. Ajustes → Dispositivos y servicios → Añadir integración → **Omada IP
+5. En el controlador Omada, crear una aplicación de la Open API en modo
+   **Cliente** (client credentials), con un rol que pueda **modificar la
+   configuración de red** y acceso al sitio. Anotar el **ID de Omada**
+   (omadacId), el **Client ID** y el **Client Secret**.
+6. Ajustes → Dispositivos y servicios → Añadir integración → **Omada IP
    Groups**, con:
-   - **Host / IP** y **Puerto** (443) del controlador, y un **usuario** local
-     con su contraseña;
-   - **Nombre del site**: el site de Omada cuyos grupos se gestionan. Si no
-     existe uno con ese nombre se usa el primero, y se guarda su nombre real;
+   - **URL** del controlador, con el puerto 443 (p. ej. `https://10.0.0.2`).
+     En los controladores físicos, el 8043 da problemas al pedir el token;
+   - **ID de Omada**, **Client ID** y **Client Secret** de la aplicación;
+   - **Nombre del site**: el site de Omada cuyos grupos se gestionan. Vacío,
+     o si no existe, se usa el primero, y se guarda su nombre real;
    - **Verificar certificado SSL**: desmarcado por defecto, porque el
      controlador usa un certificado autofirmado. Márcalo solo si le has
      puesto uno válido.
+
+**Desde la v0.4.x (usuario y contraseña):** al actualizar, la integración
+borra el usuario y la contraseña guardados y HA muestra «Reautenticar» para
+pedir los datos de la Open API (URL, ID de Omada, Client ID y Client Secret).
+Es la misma entrada, así que se conservan todos los dispositivos y entidades.
 
 Requiere Home Assistant 2026.11 o posterior: el dispositivo del controlador
 se registra con `async_get_or_create_from_info`, que está desde 2026.11 (la

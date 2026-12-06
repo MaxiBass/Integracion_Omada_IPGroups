@@ -11,14 +11,14 @@ create_group:
         text:
     ips:
       name: IPs
-      description: Lista de IPs a incluir. Cada elemento admite ip (también en CIDR, «10.0.0.0/24»), mask (opcional, 32 por defecto) y description (opcional).
+      description: Lista de IPs a incluir (al menos una, Omada no admite grupos vacíos). Cada elemento admite ip (también en CIDR, «10.0.0.0/24»), mask (opcional, 32 por defecto) y description (opcional).
       required: true
       example: '[{"ip": "192.168.1.50", "description": "Cámara entrada"}]'
       selector:
         object:
     description:
       name: Descripción
-      description: Descripción opcional del grupo.
+      description: Se ignora (en la Open API los grupos IP no tienen descripción).
       required: false
       selector:
         text:
@@ -47,7 +47,7 @@ update_group:
         object:
     description:
       name: Descripción
-      description: Nueva descripción del grupo. Si no se indica, se conserva la actual.
+      description: Se ignora (en la Open API los grupos IP no tienen descripción).
       required: false
       selector:
         text:

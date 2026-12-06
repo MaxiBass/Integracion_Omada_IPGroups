@@ -12,7 +12,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .api import OmadaApiError
+from .api import OmadaApiError, OmadaEmptyGroupError
 from .const import DEFAULT_TEMP_MINUTES, DOMAIN
 from .coordinator import OmadaIPGroupsCoordinator
 from .entity import OmadaGroupEntity, async_setup_group_entities, hub_device_info
@@ -111,6 +111,8 @@ class OmadaRemoveIpButton(OmadaGroupEntity, ButtonEntity):
         ip = _selected_ip(self.hass, self._entry, self._group_id)
         try:
             await self.coordinator.client.async_remove_ip(self._group_id, ip)
+        except OmadaEmptyGroupError as err:
+            raise HomeAssistantError(str(err)) from err
         except OmadaApiError as err:
             raise HomeAssistantError(f"Error quitando la IP: {err}") from err
         await self.coordinator.async_refresh()
@@ -168,15 +170,33 @@ class OmadaCreateGroupButton(ButtonEntity):
         self._attr_device_info = hub_device_info(entry)
 
     async def async_press(self) -> None:
-        name_unique = f"{self._entry.entry_id}_new_group_name"
+        base = self._entry.entry_id
+        name_unique = f"{base}_new_group_name"
+        ip_unique = f"{base}_new_group_ip"
+        desc_unique = f"{base}_new_group_ip_desc"
         name = _read_state(self.hass, "text", name_unique)
         if not name:
             raise HomeAssistantError("Escribe primero un nombre en 'Nombre del nuevo grupo'")
+        # Omada no admite grupos IP vacíos: el grupo se crea con su primera IP.
+        text = _read_state(self.hass, "text", ip_unique)
+        if not text:
+            raise HomeAssistantError(
+                "Escribe también una IP en 'IP del nuevo grupo': Omada no admite grupos vacíos"
+            )
+        try:
+            ip, mask = parse_ipv4(text)
+        except ValueError as err:
+            raise ServiceValidationError(f"«{text}» no es una IP válida") from err
+        description = _read_state(self.hass, "text", desc_unique) or ""
 
         try:
-            await self._coordinator.client.async_create_ip_group(name=name, ip_list=[])
+            await self._coordinator.client.async_create_ip_group(
+                name=name,
+                ip_list=[{"ip": ip, "mask": mask if mask is not None else 32, "description": description}],
+            )
         except OmadaApiError as err:
             raise HomeAssistantError(f"Error creando el grupo: {err}") from err
 
-        await _clear_text(self.hass, name_unique)
+        for unique_id in (name_unique, ip_unique, desc_unique):
+            await _clear_text(self.hass, unique_id)
         await self._coordinator.async_refresh()

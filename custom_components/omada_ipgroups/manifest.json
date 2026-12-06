@@ -1,7 +1,7 @@
 {
   "domain": "omada_ipgroups",
   "name": "Omada IP Groups",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "documentation": "https://github.com/MaxiBass/Integracion_Omada_IPGroups",
   "issue_tracker": "https://github.com/MaxiBass/Integracion_Omada_IPGroups/issues",
   "requirements": [],
