@@ -62,6 +62,8 @@ TOKEN_ERROR_CODES = frozenset({-44112, -44113})
 # otro parámetro no válido (-44116). Son datos mal puestos, no un fallo
 # pasajero: HA pide los datos otra vez.
 BAD_CREDENTIALS_CODES = frozenset({-44106, -44116})
+# «The number of Ips has reached the limit of IpGroup»: ya tiene 16 IPs.
+GROUP_FULL_CODE = -33726
 
 # Peticiones que se pueden repetir tras un fallo de red sin riesgo: leer, y
 # el PATCH, que reemplaza el grupo entero (mandarlo dos veces deja lo mismo).
@@ -90,6 +92,10 @@ class OmadaGroupNotFoundError(OmadaApiError):
 
 class OmadaEmptyGroupError(OmadaApiError):
     """El cambio dejaría un grupo IP sin ninguna IP, y Omada no lo admite."""
+
+
+class OmadaGroupFullError(OmadaApiError):
+    """El grupo ya tiene todas las IPs que admite Omada (16)."""
 
 
 class _OmadaTokenExpired(OmadaApiError):
@@ -344,6 +350,8 @@ class OmadaOpenApiClient:
         error_code = data["errorCode"]
         if error_code in TOKEN_ERROR_CODES:
             raise _OmadaTokenExpired(f"[{error_code}] {data.get('msg')}")
+        if error_code == GROUP_FULL_CODE:
+            raise OmadaGroupFullError(f"[{error_code}] {data.get('msg')}")
         if error_code != 0:
             raise OmadaApiError(f"[{error_code}] {data.get('msg')}")
         # Las lecturas traen siempre `result`; las escrituras pueden no traerlo.

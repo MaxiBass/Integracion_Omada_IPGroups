@@ -232,12 +232,14 @@ Decisiones:
   petición al controlador, la IP seguiría constando como pendiente. Si la
   petición falla, se borra el apunte.
 - **Si el controlador no responde al cumplirse el plazo, se reintenta cada
-  minuto** hasta que entra; el apunte no se pierde.
+  minuto** hasta que entra; el apunte no se pierde. Desde la v0.6.0, a los 5
+  minutos además se avisa (§14).
 - Si alguien vuelve a añadir la IP a mano entretanto, al devolverla no se
   duplica (`add_ip` ya lo evitaba); solo se borra el apunte. El sensor la
   sigue contando como fuera hasta entonces.
 - Si se borra el grupo mientras la IP está fuera, al intentar devolverla se
-  olvida el apunte con un aviso en el registro.
+  olvida el apunte con un aviso en el registro y, desde la v0.6.0, una
+  notificación (§14).
 - **Si se borra la integración con IPs fuera, sale una notificación** con
   cuáles son: una entrada nueva no hereda el registro, así que habría que
   volver a añadirlas a mano. (El 27/09 se borró y se volvió a dar de alta
@@ -608,3 +610,71 @@ migración desde una entrada v1 y que el registro de HA nunca muestre el
 Client Secret ni el ID de Omada; esto último falló en la primera versión
 (los mensajes de error llevaban la ruta con el omadacId) y se corrigió.
 
+## 14. Aviso si una IP no puede volver a su grupo (v0.6.0, diciembre de 2026)
+
+Salió en la auditoría de las integraciones del 22/12/2026. Una IP quitada
+temporalmente que no podía volver se reintentaba cada minuto, sin perderse,
+pero **solo lo decía el registro**. Con un grupo que corta Internet, el
+dispositivo se quedaba con Internet sin que nadie lo supiera. Reproducido de
+tres maneras:
+
+- **El grupo se llena mientras está fuera.** Omada admite 16 IPs por grupo; si
+  alguien ocupa el hueco, la vuelta se rechaza con `errorCode -33726` («The
+  number of Ips has reached the limit of IpGroup»).
+- **HA arranca y el controlador no responde.** La integración no llega a
+  cargar, y con ella tampoco el registro de IPs fuera: ni siquiera el registro
+  de HA nombraba la IP.
+- **El controlador deja de aceptar las credenciales.**
+
+### Qué hace ahora
+
+- A los 5 minutos de la hora de volver sale una **notificación en HA** con la
+  IP, su grupo, la hora y el motivo. Es una por entrada, con todas las que
+  estén así, y se quita sola cuando la última vuelve.
+- En **Configurar** (nuevo) se puede elegir una entidad `notify`, p. ej. la de
+  Telegram: recibe un mensaje cuando una IP no puede volver y otro cuando
+  vuelve.
+- El registro se lee **antes** de conectar con el controlador
+  (`async_load`), y las vueltas se programan después (`async_start`). Así, si
+  la integración no puede arrancar, avisa igual. Con el controlador caído HA
+  reintenta el arranque solo y se avisa de las que ya van con retraso; con las
+  credenciales rechazadas no hay más intentos hasta que alguien las cambie,
+  así que se avisa ya de todas las que tienen hora de volver.
+- Si el grupo **ya no existe**, el apunte se olvida como antes (§7), pero
+  ahora lo dice una notificación: a esa IP hay que buscarle sitio a mano.
+
+### Decisiones
+
+- **5 minutos de margen.** Un reinicio del controlador dura un par de minutos
+  y lo arreglan los reintentos.
+- **Notificación y no Reparaciones**, porque es como avisan las otras
+  integraciones de Maxi (p. ej. Carga Valle).
+- **Solo se vuelve a poner si cambia el texto**: si se descarta, no reaparece
+  con cada reintento. Tras reiniciar HA sí sale otra vez, porque HA olvida las
+  notificaciones.
+- **El mensaje no se repite**: el apunte guarda en disco que ya se mandó
+  (`notified`). Solo se marca si ha salido de verdad. HA no da error si la
+  entidad no está (al arrancar puede no estar todavía), así que se mira antes.
+- Al mensaje se le quitan `_ * ` [ ]`. Telegram los toma por formato y rechaza
+  el mensaje entero si uno queda sin pareja, y las descripciones de los equipos
+  los suelen llevar (ya pasó en Riego).
+- Un fallo del propio aviso no puede impedir que HA reintente el arranque: se
+  registra y se sigue.
+- De paso, si la integración se recarga con una vuelta a medias, lo que queda
+  de la carga anterior ya no se reprograma. Antes solo ensuciaba el registro
+  con un error cada minuto hasta reiniciar HA; con el aviso nuevo habría dado
+  una falsa alarma.
+
+### Lo que sigue igual
+
+- «Añadir IP» puede ocupar el hueco de una IP que tiene que volver: no avisa en
+  ese momento, sino cuando no puede volver.
+- Si la petición de quitar una IP se aplica pero se pierde la respuesta, el
+  apunte se borra (§7) y esa IP no vuelve ni se avisa.
+
+### Pruebas
+
+Un recorrido nuevo en `tests/test_omada_ipgroups.py`, con el controlador
+simulado rechazando más de 16 IPs como el de verdad. 176 comprobaciones, todas
+bien con HA 2026.12.3 y 2026.11.0. No se ha mandado nada al controlador de casa
+ni se ha visto el aviso en real.

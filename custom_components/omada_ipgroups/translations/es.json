@@ -47,6 +47,20 @@
       "reauth_successful": "Acceso actualizado. La integración se ha recargado."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Avisos",
+        "description": "Si una IP quitada temporalmente no puede volver a su grupo, a los 5 minutos aparece una notificación en Home Assistant, que se quita sola cuando la IP vuelve. Aquí puedes elegir que el aviso llegue también por otro sitio.",
+        "data": {
+          "notify_entity": "A quién avisar"
+        },
+        "data_description": {
+          "notify_entity": "Entidad notify (por ejemplo, la de Telegram). Vacío: solo la notificación de Home Assistant."
+        }
+      }
+    }
+  },
   "services": {
     "create_group": {
       "name": "Crear grupo IP",

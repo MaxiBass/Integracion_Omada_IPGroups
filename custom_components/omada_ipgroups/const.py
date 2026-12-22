@@ -9,6 +9,10 @@ CONF_VERIFY_SSL = "verify_ssl"
 # CONF_CLIENT_SECRET).
 CONF_OMADAC_ID = "omadac_id"
 
+# Opción (Configurar): por dónde avisar, además de la notificación de HA, si
+# una IP quitada temporalmente no puede volver a su grupo.
+CONF_NOTIFY_ENTITY = "notify_entity"
+
 DEFAULT_PORT = 443
 # Vacío: el único site del controlador (o el primero, si hay varios).
 DEFAULT_SITE_NAME = ""

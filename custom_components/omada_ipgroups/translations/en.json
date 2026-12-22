@@ -47,6 +47,20 @@
       "reauth_successful": "Login updated. The integration has been reloaded."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Alerts",
+        "description": "If an IP removed temporarily cannot return to its group, after 5 minutes a notification appears in Home Assistant, and it goes away by itself once the IP is back. Here you can choose to get the alert somewhere else too.",
+        "data": {
+          "notify_entity": "Who to alert"
+        },
+        "data_description": {
+          "notify_entity": "Notify entity (for example, the Telegram one). Empty: only the Home Assistant notification."
+        }
+      }
+    }
+  },
   "services": {
     "create_group": {
       "name": "Create IP group",

@@ -8,8 +8,10 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_URL
+from homeassistant.core import callback
+from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
 from .api import (
     OmadaAuthError,
@@ -19,6 +21,7 @@ from .api import (
     url_host_port,
 )
 from .const import (
+    CONF_NOTIFY_ENTITY,
     CONF_OMADAC_ID,
     CONF_SITE_NAME,
     CONF_VERIFY_SSL,
@@ -63,6 +66,11 @@ STEP_REAUTH_SCHEMA = vol.Schema(
         vol.Required(CONF_CLIENT_ID): str,
         vol.Required(CONF_CLIENT_SECRET): str,
     }
+)
+
+# Configurar: a quién avisar si una IP no puede volver a su grupo.
+OPTIONS_SCHEMA = vol.Schema(
+    {vol.Optional(CONF_NOTIFY_ENTITY): EntitySelector(EntitySelectorConfig(domain="notify"))}
 )
 
 # Lo que nunca se sugiere en un formulario ya relleno.
@@ -115,6 +123,11 @@ class OmadaIPGroupsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # 2 = Open API (v0.5.0). Las entradas de la 1 (usuario y contraseña) se
     # migran en async_migrate_entry y piden los datos nuevos al arrancar.
     VERSION = 2
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OmadaIPGroupsOptionsFlow:
+        return OmadaIPGroupsOptionsFlow()
 
     async def _async_validate(self, data: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
         """Prueba los datos contra el controlador: (site real, errores)."""
@@ -208,4 +221,18 @@ class OmadaIPGroupsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(STEP_REAUTH_SCHEMA, suggested),
             errors=errors,
             description_placeholders={"url": entry.data.get(CONF_URL, "")},
+        )
+
+
+class OmadaIPGroupsOptionsFlow(config_entries.OptionsFlow):
+    """Configurar: los avisos. No recarga nada, se leen al ir a avisar."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
         )

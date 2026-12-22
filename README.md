@@ -28,6 +28,10 @@ Historial de decisiones y de la revisión: [`docs/DECISIONES.md`](docs/DECISIONE
     «Volver a añadir» y el sensor «Quitadas temporalmente», con cuándo
     vuelve cada IP,
   - el botón «Borrar este grupo».
+- Una **notificación** si una IP quitada temporalmente no puede volver a su
+  hora, con el motivo: el grupo se ha llenado (Omada admite 16 IPs por grupo),
+  el controlador no responde... Sale a los 5 minutos y se quita sola cuando la
+  IP vuelve; mientras tanto se sigue intentando cada minuto.
 - En el dispositivo del controlador: los campos «Nombre del nuevo grupo»,
   «IP del nuevo grupo» y «Descripción de esa IP», y el botón «Crear grupo».
   Omada no admite grupos IP vacíos: un grupo se crea con su primera IP, y la
@@ -41,6 +45,8 @@ Solo gestiona grupos de tipo IP; los de MAC, puertos o países se ignoran.
 
 Además, en la ficha de la integración (Ajustes → Dispositivos y servicios):
 
+- **Configurar**: por dónde más avisar si una IP no puede volver, p. ej. la
+  entidad de notificación de Telegram.
 - **Reconfigurar**: cambia la URL, las credenciales de la Open API o el site
   sin borrar la integración ni perder sus entidades.
 - Si el controlador deja de aceptar las credenciales, HA avisa y las pide de

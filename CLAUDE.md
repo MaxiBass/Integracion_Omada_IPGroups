@@ -29,11 +29,13 @@ custom_components/omada_ipgroups/
   api.py          cliente de la Open API oficial del controlador (sin HA)
   coordinator.py  sondeo de los grupos cada 120 s
   __init__.py     alta de la entrada, dispositivo del controlador, servicios
-  temporal.py     IPs quitadas temporalmente: registro en disco y vuelta sola
+  temporal.py     IPs quitadas temporalmente: registro en disco, vuelta sola y
+                  aviso si no pueden volver
   entity.py       DeviceInfo, clase base de las entidades de un grupo y su alta
   util.py         validación de IPs (IPv4, admite CIDR)
   sensor.py, text.py, select.py, number.py, button.py
-  config_flow.py  alta, reconfigurar y volver a pedir las credenciales
+  config_flow.py  alta, reconfigurar, volver a pedir las credenciales y
+                  Configurar (a quién avisar)
   diagnostics.py  diagnóstico descargable, sin credenciales
   services.yaml, strings.json, translations/
   brand/          icono propio (HA 2026.9 lo lee de aquí)
@@ -57,7 +59,11 @@ En particular:
   solo se pide otro token y se repite con el token caducado (-44112/-44113 o
   HTTP 401); un rechazo del controlador no se repite, ni un POST tras un
   fallo de red (§11, §13).
-- Omada no admite grupos IP vacíos y el PATCH exige el grupo entero (§13).
+- Omada no admite grupos IP vacíos ni de más de 16 IPs, y el PATCH exige el
+  grupo entero (§13, §14).
+- El registro de IPs quitadas temporalmente se lee **antes** de conectar con
+  el controlador: si la integración no arranca, tiene que poder avisar de las
+  que se quedan fuera de su grupo (§14).
 
 ## Flujo para editar
 

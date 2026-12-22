@@ -55,7 +55,12 @@ from .const import (
     SERVICE_UPDATE_GROUP,
 )
 from .entity import hub_device_info
-from .temporal import STORAGE_VERSION, TemporaryRemovals, storage_key
+from .temporal import (
+    STORAGE_VERSION,
+    TemporaryRemovals,
+    async_dismiss_notification,
+    storage_key,
+)
 from .util import ip_only, ip_with_mask
 
 _LOGGER = logging.getLogger(__name__)
@@ -175,8 +180,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> b
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> bool:
-    """Configura una entrada de Omada IP Groups."""
+async def _async_connect(hass: HomeAssistant, entry: OmadaConfigEntry) -> OmadaIPGroupsCoordinator:
+    """Conecta con el controlador y hace el primer sondeo."""
     data = entry.data
     if not all(data.get(key) for key in (CONF_OMADAC_ID, CONF_CLIENT_ID, CONF_CLIENT_SECRET)):
         # Recién migrada desde la v1 (o datos incompletos): HA muestra
@@ -230,11 +235,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> boo
     except Exception:
         await client.async_close()
         raise
+    return coordinator
 
-    # IPs quitadas temporalmente: se cargan de disco y, si alguna debía haber
-    # vuelto mientras HA estaba apagado, vuelve ahora.
-    coordinator.temporales = TemporaryRemovals(hass, entry, coordinator)
-    await coordinator.temporales.async_load()
+
+async def async_setup_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> bool:
+    """Configura una entrada de Omada IP Groups."""
+    # Las IPs quitadas temporalmente se leen antes de conectar: si no se puede,
+    # hay que avisar de las que se quedan fuera de su grupo.
+    temporales = TemporaryRemovals(hass, entry)
+    await temporales.async_load()
+    try:
+        coordinator = await _async_connect(hass, entry)
+    except (ConfigEntryAuthFailed, ConfigEntryNotReady) as err:
+        await temporales.async_report_setup_failed(err)
+        raise
+
+    # Si alguna debía haber vuelto mientras HA estaba apagado, vuelve ahora.
+    coordinator.temporales = temporales
+    temporales.async_start(coordinator)
 
     entry.runtime_data = coordinator
 
@@ -266,6 +284,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: OmadaConfigEntry) -> No
     Ya no habrá quien las devuelva (una entrada nueva no hereda el registro),
     así que hay que volver a añadirlas a mano.
     """
+    async_dismiss_notification(hass, entry.entry_id)
     store: Store[dict] = Store(hass, STORAGE_VERSION, storage_key(entry.entry_id))
     stored = await store.async_load() or {}
     pending = [

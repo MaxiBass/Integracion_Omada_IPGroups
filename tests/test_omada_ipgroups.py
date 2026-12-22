@@ -95,8 +95,8 @@ class ControladorFalso:
 
     Imita lo comprobado en el real: errorCode con HTTP 200, el token en la
     cabecera `Authorization: AccessToken=…`, el PATCH que exige el grupo
-    entero, los grupos IP que no pueden quedar vacíos, la descripción vacía
-    que no se admite y el grupo «Any» que no se puede editar.
+    entero, los grupos IP que no pueden quedar vacíos ni pasar de 16 IPs, la
+    descripción vacía que no se admite y el grupo «Any» que no se puede editar.
     """
 
     def __init__(self) -> None:
@@ -216,6 +216,8 @@ class ControladorFalso:
             return {"errorCode": -1001, "msg": "Invalid request parameters."}
         if not cuerpo.get("ipList"):
             return {"errorCode": -1001, "msg": "The ipList of group should not be empty."}
+        if len(cuerpo["ipList"]) > 16:
+            return {"errorCode": -33726, "msg": "The number of Ips has reached the limit of IpGroup."}
         for entrada in cuerpo["ipList"]:
             if "description" in entrada and not entrada["description"]:
                 return {"errorCode": -1001, "msg": "Invalid request parameters."}
@@ -1223,6 +1225,249 @@ async def _recorrido_migracion(directorio: Path) -> None:
         logging.getLogger().removeHandler(registros)
 
 
+async def _recorrido_aviso(directorio: Path) -> None:
+    """Una IP quitada un rato que no puede volver a su grupo (DECISIONES §14)."""
+    from homeassistant.components import persistent_notification
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.util import dt as dt_util
+
+    registros = _Registros()
+    logging.getLogger().addHandler(registros)
+    hass = await _arrancar_hass(directorio)
+    controlador = ControladorFalso()
+    # «Invitados», lleno: 16 IPs. La descripción lleva un guion bajo a
+    # propósito: Telegram rechaza el mensaje entero si queda uno suelto.
+    controlador.grupos["g1"]["ipList"] = [
+        {"ip": "10.0.0.20", "mask": 32, "description": "Equipo_prueba"},
+        *({"ip": f"10.0.0.{n}", "mask": 32} for n in range(101, 116)),
+    ]
+    instalar_doble(controlador)
+    una = "10.0.0.20"
+    mensajes: list[str] = []
+    fallo: list[Exception] = []
+
+    async def notificar(llamada) -> None:
+        if fallo:
+            raise fallo[0]
+        mensajes.append(llamada.data["message"])
+
+    hass.services.async_register("notify", "send_message", notificar)
+    hass.states.async_set("notify.prueba", "unknown")
+
+    try:
+        entrada = _entrada()
+        await hass.config_entries.async_add(entrada)
+        await hass.async_block_till_done()
+        eid = entrada.entry_id
+        clase = type(entrada.runtime_data.temporales)
+
+        def gestor():
+            return entrada.runtime_data.temporales
+
+        def dentro() -> bool:
+            return una in [e["ip"] for e in controlador.grupos["g1"]["ipList"]]
+
+        def notificacion(sufijo: str = "no_vuelven") -> str | None:
+            avisos = persistent_notification._async_get_or_create_notifications(hass)
+            return avisos.get(f"omada_ipgroups_{eid}_{sufijo}", {}).get("message")
+
+        async def quitar(minutos_tarde: float) -> None:
+            """La quita 10 minutos y hace que su hora fuera hace `minutos_tarde`."""
+            await hass.services.async_call(
+                DOMINIO, "remove_ip_temporarily", {"group_id": "g1", "ip": una, "minutes": 10}, blocking=True
+            )
+            await poner_hora(minutos_tarde)
+
+        async def poner_hora(minutos_tarde: float) -> None:
+            gestor()._data["g1"][una]["restore_at"] = (
+                dt_util.utcnow() - timedelta(minutes=minutos_tarde)
+            ).isoformat()
+            await gestor()._async_save()
+
+        async def reintentar() -> None:
+            """Lo que hace el temporizador cada minuto."""
+            if cancelar := gestor()._timers.pop(("g1", una), None):
+                cancelar()
+            await gestor()._async_expired("g1", una, dt_util.utcnow())
+
+        async def recargar() -> None:
+            await hass.config_entries.async_reload(eid)
+            await hass.async_block_till_done()
+            await asyncio.sleep(0.1)  # la vuelta que ya tocaba
+            await hass.async_block_till_done()
+
+        async def anadir(ip: str) -> None:
+            await hass.services.async_call(DOMINIO, "add_ip", {"group_id": "g1", "ip": ip}, blocking=True)
+
+        async def sacar(ip: str) -> None:
+            await hass.services.async_call(DOMINIO, "remove_ip", {"group_id": "g1", "ip": ip}, blocking=True)
+
+        # ── Configurar ──
+        print("\n  · a quién avisar, en Configurar")
+        flujo = await hass.config_entries.options.async_init(eid)
+        fin = await hass.config_entries.options.async_configure(
+            flujo["flow_id"], {"notify_entity": "notify.prueba"}
+        )
+        await hass.async_block_till_done()
+        comprobar(flujo.get("step_id") == "init" and fin.get("type") == "create_entry"
+                  and dict(entrada.options) == {"notify_entity": "notify.prueba"},
+                  "se elige la entidad y se guarda")
+        flujo = await hass.config_entries.options.async_init(eid)
+        sugeridos = {str(k): (k.description or {}).get("suggested_value") for k in flujo["data_schema"].schema}
+        comprobar(sugeridos == {"notify_entity": "notify.prueba"}, "al volver a entrar sale la elegida")
+        hass.config_entries.options.async_abort(flujo["flow_id"])
+
+        # ── Alguien ocupa su hueco ──
+        print("\n  · el grupo se llena mientras está fuera")
+        await quitar(4)
+        await anadir("10.0.0.99")
+        await reintentar()
+        comprobar(not dentro() and notificacion() is None and not mensajes,
+                  "4 minutos tarde: se reintenta, aún sin avisar")
+        await poner_hora(6)
+        await reintentar()
+        texto = notificacion() or ""
+        comprobar("10.0.0.20 (Equipo_prueba) tenía que volver a «Invitados»" in texto and "está lleno" in texto,
+                  f"6 minutos tarde: notificación con la IP, el grupo y el motivo ({texto[:150]!r})")
+        comprobar(len(mensajes) == 1 and "10.0.0.20 (Equipo prueba)" in mensajes[0] and "_" not in mensajes[0],
+                  f"y un mensaje sin caracteres que Telegram rechace ({mensajes})")
+        persistent_notification.async_dismiss(hass, f"omada_ipgroups_{eid}_no_vuelven")
+        await reintentar()
+        comprobar(notificacion() is None and len(mensajes) == 1,
+                  "si se descarta, el reintento siguiente no la vuelve a poner ni repite el mensaje")
+        await recargar()
+        comprobar(notificacion() is not None and len(mensajes) == 1,
+                  "tras recargar vuelve a salir la notificación, pero no se repite el mensaje")
+        await sacar("10.0.0.99")
+        await reintentar()
+        comprobar(dentro() and notificacion() is None, "al hacerle sitio vuelve, y la notificación se quita sola")
+        comprobar(len(mensajes) == 2 and "ya ha vuelto" in mensajes[1], f"y lo dice ({mensajes[1:]})")
+
+        # Alguien la devuelve a mano y la quita otro rato antes del reintento.
+        await quitar(6)
+        await anadir("10.0.0.99")
+        await reintentar()
+        atascada = notificacion() is not None
+        await sacar("10.0.0.99")
+        await anadir(una)
+        await quitar(-10)
+        comprobar(atascada and notificacion() is None, "si se quita otro rato, el aviso de antes ya no vale")
+        await hass.services.async_call(DOMINIO, "restore_ips", {"group_id": "g1", "ip": una}, blocking=True)
+
+        # ── El controlador no responde al arrancar ──
+        print("\n  · la integración no puede arrancar")
+        mensajes.clear()
+        await quitar(-10)
+        controlador.caido = True
+        await recargar()
+        comprobar(entrada.state is ConfigEntryState.SETUP_RETRY and notificacion() is None,
+                  "controlador caído y la IP aún en plazo: sin aviso")
+        controlador.caido = False
+        await recargar()
+        await poner_hora(20)
+        controlador.caido = True
+        await recargar()
+        comprobar("no responde" in (notificacion() or "") and len(mensajes) == 1,
+                  f"controlador caído y la IP con retraso: avisa aunque no arranque ({mensajes})")
+        await recargar()
+        comprobar(entrada.state is ConfigEntryState.SETUP_RETRY and len(mensajes) == 1,
+                  "HA sigue reintentando el arranque y el mensaje no se repite")
+        original = clase._async_report_stuck
+
+        async def roto(self) -> None:
+            raise KeyError("fallo en el aviso")
+
+        clase._async_report_stuck = roto
+        await recargar()
+        clase._async_report_stuck = original
+        comprobar(entrada.state is ConfigEntryState.SETUP_RETRY
+                  and bool(registros.con("Error inesperado avisando", "fallo en el aviso")),
+                  "un fallo en el propio aviso no impide que HA reintente")
+        controlador.caido = False
+        await recargar()
+        comprobar(dentro() and notificacion() is None and "ya ha vuelto" in mensajes[-1],
+                  "cuando responde, la IP vuelve y el aviso se quita")
+
+        mensajes.clear()
+        await quitar(-10)
+        controlador.clave_mala = True
+        await recargar()
+        texto = notificacion() or ""
+        comprobar(entrada.state is ConfigEntryState.SETUP_ERROR and "tiene que volver" in texto
+                  and "no podrá" in texto and "credenciales" in texto and len(mensajes) == 1,
+                  f"credenciales rechazadas: avisa ya, porque HA no lo va a reintentar ({texto[:150]!r})")
+        controlador.clave_mala = False
+        await recargar()
+        comprobar(entrada.state is ConfigEntryState.LOADED and notificacion() is None
+                  and gestor().records("g1") and not dentro(),
+                  "con las buenas se quita el aviso, y la IP sigue fuera hasta su hora")
+
+        # ── El aviso no sale a la primera ──
+        print("\n  · Telegram no está o falla")
+        mensajes.clear()
+        gestor()._data["g1"][una].pop("notified")
+        controlador.caido = True
+        await poner_hora(6)
+        hass.states.async_set("notify.prueba", "unavailable")
+        await reintentar()
+        comprobar(not mensajes and notificacion() is not None, "sin la entidad, queda la notificación de HA")
+        hass.states.async_set("notify.prueba", "unknown")
+        fallo.append(HomeAssistantError("sin conexión"))
+        await reintentar()
+        comprobar(not mensajes and ("g1", una) in gestor()._timers,
+                  "si el envío falla, la vuelta se sigue reintentando")
+        fallo.clear()
+        await reintentar()
+        comprobar(len(mensajes) == 1, "y el mensaje sale en cuanto se puede")
+
+        # ── Recargar con una vuelta a medias ──
+        print("\n  · recargar con una vuelta a medias")
+        viejo = gestor()
+        controlador.caido, controlador.retardo = False, 0.1
+        viejo._cancel("g1", una)
+        vuelta = asyncio.create_task(viejo._async_expired("g1", una, dt_util.utcnow()))
+        await asyncio.sleep(0.05)
+        viejo.async_unload()
+        controlador.caido = True
+        await vuelta
+        comprobar(not viejo._timers, "lo que quedaba de la carga anterior no se reprograma")
+        controlador.caido, controlador.retardo = False, 0.0
+        await recargar()
+        comprobar(dentro() and notificacion() is None, "y la carga nueva la devuelve")
+
+        # ── El grupo ya no existe ──
+        print("\n  · el grupo ya no existe")
+        mensajes.clear()
+        await quitar(0)
+        grupo = controlador.grupos.pop("g1")
+        await reintentar()
+        texto = notificacion(f"sin_grupo_{una}") or ""
+        comprobar("«Invitados» ya no existe" in texto and una in texto and len(mensajes) == 1
+                  and not gestor().records("g1"),
+                  f"se olvida como antes, pero ahora avisa ({texto[:90]!r})")
+        controlador.grupos["g1"] = grupo
+
+        # ── Borrar la integración con una atascada ──
+        print("\n  · borrar la integración con una IP atascada")
+        await anadir(una)
+        await quitar(6)
+        await anadir("10.0.0.99")
+        await reintentar()
+        comprobar(notificacion() is not None, "atascada otra vez")
+        await hass.config_entries.async_remove(eid)
+        await hass.async_block_till_done()
+        comprobar(notificacion() is None and una in (notificacion("temporales") or ""),
+                  "la notificación de que se reintenta se cambia por la de que ya no volverá sola")
+
+        tardios = list(dict.fromkeys(registros.con("Detected that custom integration 'omada_ipgroups'")))
+        comprobar(not tardios, f"ningún aviso de HA sobre la integración {tardios or ''}")
+        comprobar(len(registros.con("Error inesperado")) == 1, "ni más errores inesperados que el provocado")
+    finally:
+        await hass.async_stop(force=True)
+        logging.getLogger().removeHandler(registros)
+
+
 def test_home_assistant() -> None:
     try:
         import homeassistant  # noqa: F401
@@ -1231,7 +1476,8 @@ def test_home_assistant() -> None:
         return
 
     for titulo, recorrido in (("Integración en un Home Assistant real", _recorrido),
-                              ("Paso de la v1 (usuario y contraseña) a la Open API", _recorrido_migracion)):
+                              ("Paso de la v1 (usuario y contraseña) a la Open API", _recorrido_migracion),
+                              ("Aviso si una IP no puede volver a su grupo", _recorrido_aviso)):
         print(f"\n{titulo}")
         directorio = Path(tempfile.mkdtemp(prefix="omada_ipgroups_"))
         try:
