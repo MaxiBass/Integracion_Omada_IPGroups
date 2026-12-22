@@ -81,6 +81,12 @@ class OmadaTempRemovedSensor(OmadaGroupEntity, SensorEntity):
     _attr_name = "Quitadas temporalmente"
 
     @property
+    def available(self) -> bool:
+        # El dato es de HA: con el controlador caído, que es cuando una IP
+        # puede no volver, tiene que seguir viéndose.
+        return self._group is not None or bool(self._records)
+
+    @property
     def _records(self) -> list[dict[str, Any]]:
         return self.coordinator.temporales.records(self._group_id)
 

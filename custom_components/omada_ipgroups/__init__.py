@@ -22,6 +22,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady,
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
@@ -71,7 +72,7 @@ type OmadaConfigEntry = ConfigEntry[OmadaIPGroupsCoordinator]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-_MASK = vol.All(vol.Coerce(int), vol.Range(min=0, max=32))
+_MASK = vol.All(vol.Coerce(int), vol.Range(min=1, max=32))
 
 # La IP admite CIDR («10.0.0.0/24»): ip_with_mask separa la máscara.
 IP_ENTRY_SCHEMA = vol.All(
@@ -352,6 +353,8 @@ def _client_service(
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
+    """Solo para administradores: cambian quién tiene Internet. A las
+    automatizaciones no les afecta (sus llamadas no llevan usuario)."""
     client_services = {
         SERVICE_CREATE_GROUP: (
             lambda c, d: c.client.async_create_ip_group(
@@ -376,23 +379,22 @@ def _async_register_services(hass: HomeAssistant) -> None:
             SERVICE_DELETE_GROUP_SCHEMA,
         ),
         SERVICE_ADD_IP: (
-            lambda c, d: c.client.async_add_ip(
-                group_id=d[ATTR_GROUP_ID],
-                ip=d[ATTR_IP],
-                mask=d[ATTR_MASK],
-                description=d.get(ATTR_DESCRIPTION, ""),
+            lambda c, d: c.temporales.async_add_ip(
+                d[ATTR_GROUP_ID], d[ATTR_IP], d[ATTR_MASK], d.get(ATTR_DESCRIPTION, "")
             ),
             "Error añadiendo IP al grupo",
             SERVICE_ADD_IP_SCHEMA,
         ),
         SERVICE_REMOVE_IP: (
-            lambda c, d: c.client.async_remove_ip(group_id=d[ATTR_GROUP_ID], ip=d[ATTR_IP]),
+            lambda c, d: c.temporales.async_remove_for_good(d[ATTR_GROUP_ID], d[ATTR_IP]),
             "Error quitando IP del grupo",
             SERVICE_REMOVE_IP_SCHEMA,
         ),
     }
     for service, (action, error, schema) in client_services.items():
-        hass.services.async_register(DOMAIN, service, _client_service(action, error), schema=schema)
+        async_register_admin_service(
+            hass, DOMAIN, service, _client_service(action, error), schema=schema
+        )
 
     # Estos dos ya dan HomeAssistantError claros (temporal.py).
     async def handle_remove_ip_temporarily(call: ServiceCall) -> None:
@@ -408,12 +410,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
             call.data[ATTR_GROUP_ID], call.data.get(ATTR_IP)
         )
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_REMOVE_IP_TEMPORARILY,
         handle_remove_ip_temporarily,
         schema=SERVICE_REMOVE_IP_TEMPORARILY_SCHEMA,
     )
-    hass.services.async_register(
-        DOMAIN, SERVICE_RESTORE_IPS, handle_restore_ips, schema=SERVICE_RESTORE_IPS_SCHEMA
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_RESTORE_IPS, handle_restore_ips, schema=SERVICE_RESTORE_IPS_SCHEMA
     )

@@ -230,16 +230,17 @@ Decisiones:
   venció con HA apagado, la IP vuelve nada más arrancar.
 - **Se apunta antes de quitarla.** Si HA se cayera justo después de la
   petición al controlador, la IP seguiría constando como pendiente. Si la
-  petición falla, se borra el apunte.
+  petición falla, se borra el apunte solo si consta que la IP sigue dentro
+  (desde la v0.7.0, §15).
 - **Si el controlador no responde al cumplirse el plazo, se reintenta cada
   minuto** hasta que entra; el apunte no se pierde. Desde la v0.6.0, a los 5
   minutos además se avisa (§14).
 - Si alguien vuelve a añadir la IP a mano entretanto, al devolverla no se
   duplica (`add_ip` ya lo evitaba); solo se borra el apunte. El sensor la
   sigue contando como fuera hasta entonces.
-- Si se borra el grupo mientras la IP está fuera, al intentar devolverla se
-  olvida el apunte con un aviso en el registro y, desde la v0.6.0, una
-  notificación (§14).
+- Si se borra el grupo mientras la IP está fuera, se olvida el apunte con un
+  aviso en el registro y, desde la v0.6.0, una notificación (§14). Desde la
+  v0.7.0 no basta una lectura en la que el grupo no salga (§15).
 - **Si se borra la integración con IPs fuera, sale una notificación** con
   cuáles son: una entrada nueva no hereda el registro, así que habría que
   volver a añadirlas a mano. (El 27/09 se borró y se volvió a dar de alta
@@ -665,7 +666,7 @@ tres maneras:
   con un error cada minuto hasta reiniciar HA; con el aviso nuevo habría dado
   una falsa alarma.
 
-### Lo que sigue igual
+### Lo que seguía igual (resuelto en la v0.7.0, §15)
 
 - «Añadir IP» puede ocupar el hueco de una IP que tiene que volver: no avisa en
   ese momento, sino cuando no puede volver.
@@ -678,3 +679,49 @@ Un recorrido nuevo en `tests/test_omada_ipgroups.py`, con el controlador
 simulado rechazando más de 16 IPs como el de verdad. 176 comprobaciones, todas
 bien con HA 2026.12.3 y 2026.11.0. No se ha mandado nada al controlador de casa
 ni se ha visto el aviso en real.
+
+## 15. Resto de la auditoría (v0.7.0, diciembre de 2026)
+
+### IPs fuera un rato
+
+- **Se pierde la respuesta al quitar una IP.** Antes se borraba el apunte y, si
+  el controlador sí la había quitado, no volvía nunca. Ahora se vuelve a leer el
+  grupo: si la IP no está, o no se puede saber, el apunte se queda y la vuelta
+  se programa. Es seguro, porque volver a añadirla no duplica. El error que ve
+  quien pulsa lo dice.
+- **Una lectura sin el grupo no basta para olvidar la IP.** Se reintenta como
+  cualquier otro fallo y el botón «Volver a añadir» da error. Solo se da el
+  grupo por borrado si salen los demás y pasan 5 minutos de la hora de volver.
+- **`remove_ip` cancela la vuelta** de una IP que está fuera, y repetir «Quitar
+  temporalmente» (servicio `remove_ip_temporarily`) cambia el plazo.
+- **«Añadir IP» no ocupa el hueco** de una IP que tiene hora de volver: da error
+  y lo explica. Desde la web de Omada sí se puede; para eso está el aviso (§14).
+- «Quitadas temporalmente» sigue visible con el controlador caído: el dato es
+  de HA.
+
+### Cambios de grupo
+
+- **Tras un fallo de red en el PATCH se vuelve a leer el grupo** y se rehace el
+  cambio, en vez de repetir la lista leída antes: esa podía deshacer un cambio
+  hecho en la web entre los dos intentos.
+- **La lista se manda ordenada por IP.** Antes, la que volvía quedaba al final.
+- **`10.0.0.50/24` se rechaza al añadir**: son las 256 direcciones de la red, no
+  un equipo, y en un grupo sin Internet dejaría a todos sin ella. `10.0.0.0/24`
+  sigue valiendo. La máscara va de 1 a 32. Al quitar se admite con cualquiera.
+- A las descripciones se les quitan los espacios de los extremos.
+
+### Permisos, credenciales y registro
+
+- **Los servicios son solo para administradores.** Las automatizaciones y los
+  scripts que lanza HA siguen igual (sus llamadas no llevan usuario). Los
+  botones no cambian: los puede pulsar cualquiera que vea el panel.
+- **A los tres sondeos seguidos con las credenciales rechazadas, HA las pide.**
+  No se lanza `ConfigEntryAuthFailed` porque pararía el sondeo (§8): así, si el
+  controlador las vuelve a aceptar, sigue solo.
+- El reintento tras un fallo de red se registra en DEBUG: el error del segundo
+  intento ya avisa, y con el controlador caído salía una línea por sondeo.
+- Las credenciales y los tokens se tapan en los errores y en el registro, no
+  solo el ID de Omada: al renovar el token van en la URL.
+
+Probado con el controlador simulado, en HA 2026.12.3 y 2026.11.0. No se ha
+mandado nada al controlador de casa.

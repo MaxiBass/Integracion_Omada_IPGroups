@@ -21,6 +21,35 @@ def parse_ipv4(value: Any) -> tuple[str, int | None]:
     return str(interface.ip), mask
 
 
+def check_network(ip: str, mask: int) -> None:
+    """ValueError si la máscara mete en el grupo más equipos de los que parece.
+
+    «10.0.0.50/24» no es un equipo: son los 256 de su red. Muchos aparatos
+    enseñan así su IP, y en un grupo sin Internet dejaría a todos sin ella.
+    """
+    if mask == 32:
+        return
+    if not 1 <= mask < 32:
+        raise ValueError("la máscara tiene que estar entre 1 y 32")
+    network = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+    if str(network.network_address) != ip:
+        raise ValueError(
+            f"{ip}/{mask} es la red entera ({network.num_addresses} direcciones). Para un solo "
+            f"equipo escribe {ip}; para toda la red, {network}"
+        )
+
+
+def parse_new_ipv4(value: Any) -> tuple[str, int]:
+    """La IP y la máscara (32 si no trae) de algo que se va a añadir."""
+    try:
+        ip, mask = parse_ipv4(value)
+    except ValueError as err:
+        raise ValueError(f"«{value}» no es una IP válida") from err
+    mask = 32 if mask is None else mask
+    check_network(ip, mask)
+    return ip, mask
+
+
 def ip_only(value: Any) -> str:
     """Validador: una IPv4 (con o sin máscara, que se ignora) → solo la IP."""
     try:
@@ -44,4 +73,10 @@ def ip_with_mask(entry: dict[str, Any]) -> dict[str, Any]:
         raise vol.Invalid(
             f"La máscara de {entry[ATTR_IP]} no coincide con mask={mask}", path=[ATTR_MASK]
         )
-    return {**entry, ATTR_IP: ip, ATTR_MASK: mask if mask is not None else (cidr_mask or 32)}
+    if mask is None:
+        mask = 32 if cidr_mask is None else cidr_mask
+    try:
+        check_network(ip, mask)
+    except ValueError as err:
+        raise vol.Invalid(str(err), path=[ATTR_IP]) from err
+    return {**entry, ATTR_IP: ip, ATTR_MASK: mask}

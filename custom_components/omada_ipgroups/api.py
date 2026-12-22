@@ -32,10 +32,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import ipaddress
 import logging
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 
@@ -64,12 +65,13 @@ TOKEN_ERROR_CODES = frozenset({-44112, -44113})
 BAD_CREDENTIALS_CODES = frozenset({-44106, -44116})
 # «The number of Ips has reached the limit of IpGroup»: ya tiene 16 IPs.
 GROUP_FULL_CODE = -33726
+MAX_IPS = 16
 
-# Peticiones que se pueden repetir tras un fallo de red sin riesgo: leer, y
-# el PATCH, que reemplaza el grupo entero (mandarlo dos veces deja lo mismo).
-# Un POST repetido podría crear dos grupos, y un DELETE repetido daría error
-# aunque el primero hubiera borrado el grupo.
-_IDEMPOTENT_METHODS = frozenset({"GET", "PATCH"})
+# Tras un fallo de red solo se repite tal cual una lectura. Un POST repetido
+# podría crear dos grupos, y un DELETE daría error aunque el primero hubiera
+# borrado el grupo. El PATCH lo repite _async_modify_group, volviendo a leer el
+# grupo: la lista de antes desharía lo que se hubiera cambiado en la web.
+_IDEMPOTENT_METHODS = frozenset({"GET"})
 
 EMPTY_GROUP_MESSAGE = "No se puede dejar un grupo vacío: bórralo o añade otra IP antes"
 
@@ -87,7 +89,14 @@ class OmadaConnectionError(OmadaApiError):
 
 
 class OmadaGroupNotFoundError(OmadaApiError):
-    """El grupo pedido no existe (o ya no) en el controlador."""
+    """El grupo pedido no sale en la lista del controlador.
+
+    `others`: si han salido otros. Una lista vacía puede ser un fallo pasajero.
+    """
+
+    def __init__(self, message: str, others: bool = True) -> None:
+        super().__init__(message)
+        self.others = others
 
 
 class OmadaEmptyGroupError(OmadaApiError):
@@ -100,6 +109,13 @@ class OmadaGroupFullError(OmadaApiError):
 
 class _OmadaTokenExpired(OmadaApiError):
     """El token ya no vale: hay que pedir otro (uso interno)."""
+
+
+def _ip_order(entry: dict[str, Any]) -> tuple[int, int]:
+    try:
+        return int(ipaddress.IPv4Address(entry["ip"])), entry["mask"] or 0
+    except ValueError:
+        return 1 << 32, 0  # lo que no se entienda, al final y como estaba
 
 
 def normalize_url(url: str) -> str:
@@ -290,8 +306,8 @@ class OmadaOpenApiClient:
     ) -> Any:
         """Hace una petición; con el token caducado pide otro y la repite una vez.
 
-        Tras un fallo de red solo se repiten GET y PATCH (ver
-        _IDEMPOTENT_METHODS). Un rechazo del controlador no se repite.
+        Tras un fallo de red solo se repite un GET (ver _IDEMPOTENT_METHODS).
+        Un rechazo del controlador no se repite.
         """
         await self._async_ensure_token()
         generation = self._token_generation
@@ -305,7 +321,8 @@ class OmadaOpenApiClient:
         except OmadaConnectionError as err:
             if not _retry or method not in _IDEMPOTENT_METHODS:
                 raise
-            _LOGGER.warning(
+            # En DEBUG: si el segundo intento también falla, ya lo dice el error.
+            _LOGGER.debug(
                 "Fallo de red hablando con el controlador Omada (%s), se repite una vez", err
             )
         return await self._async_request(
@@ -360,8 +377,19 @@ class OmadaOpenApiClient:
         return data.get("result")
 
     def _safe(self, path: str) -> str:
-        """La ruta para mensajes de error y registro: sin el omadacId."""
-        return path.replace(self._omadac_id, "{omadacId}") if self._omadac_id else path
+        """Un texto para mensajes de error y registro: sin el omadacId ni
+        credenciales (al renovar el token van en la URL, y aiohttp la cita)."""
+        for secret, name in (
+            (self._omadac_id, "omadacId"),
+            (self._client_secret, "client_secret"),
+            (self._client_id, "client_id"),
+            (self._refresh_token, "refresh_token"),
+            (self._access_token, "access_token"),
+        ):
+            if secret:
+                for form in (secret, quote(secret, safe="")):
+                    path = path.replace(form, f"{{{name}}}")
+        return path
 
     def _groups_path(self, suffix: str = "") -> str:
         return f"/openapi/v1/{self._omadac_id}/sites/{self._site_id}/profiles/groups{suffix}"
@@ -383,7 +411,9 @@ class OmadaOpenApiClient:
         for group in groups:
             if group.get("groupId") == group_id:
                 return group
-        raise OmadaGroupNotFoundError(f"Grupo IP con id '{group_id}' no encontrado")
+        raise OmadaGroupNotFoundError(
+            f"El controlador no muestra el grupo IP con id '{group_id}'", others=bool(groups)
+        )
 
     # Todas las escrituras van con self._write_lock: así una no lee el grupo
     # mientras otra lo está cambiando (ver __init__).
@@ -415,9 +445,8 @@ class OmadaOpenApiClient:
 
         `description` se ignora: en la Open API los grupos IP no tienen.
         """
-        payload = self._build_group_payload(name, ip_list)
         async with self._write_lock:
-            return await self._async_patch_group(group_id, payload)
+            return await self._async_modify_group(group_id, lambda _group: ip_list, name)
 
     async def async_delete_ip_group(self, group_id: str) -> Any:
         async with self._write_lock:
@@ -426,54 +455,88 @@ class OmadaOpenApiClient:
             )
 
     async def async_add_ip(
-        self, group_id: str, ip: str, mask: int = 32, description: str = ""
+        self, group_id: str, ip: str, mask: int = 32, description: str = "", reserved: int = 0
     ) -> Any:
-        """Añade una IP a un grupo existente (lee + reenvía el grupo entero)."""
-        async with self._write_lock:
-            group = await self.async_get_ip_group(group_id)
-            ip_list = list(group.get("ipList") or [])
+        """Añade una IP a un grupo existente (lee + reenvía el grupo entero).
 
+        `reserved`: huecos que hay que dejar libres, los de las IPs que están
+        fuera un rato y tienen que volver (temporal.py).
+        """
+
+        def change(group: dict[str, Any]) -> list[dict[str, Any]] | None:
+            ip_list = list(group.get("ipList") or [])
             if any(entry.get("ip") == ip for entry in ip_list):
                 _LOGGER.debug("La IP %s ya está en el grupo %s, no se duplica", ip, group_id)
-                return group
+                return None
+            if reserved and len(ip_list) < MAX_IPS <= len(ip_list) + reserved:
+                raise OmadaGroupFullError(
+                    f"los huecos que quedan en el grupo ({MAX_IPS - len(ip_list)}) son de IPs "
+                    "quitadas temporalmente que tienen que volver"
+                )
+            return [*ip_list, {"ip": ip, "mask": mask, "description": description}]
 
-            ip_list.append({"ip": ip, "mask": mask, "description": description})
-            return await self._async_patch_group(
-                group_id, self._build_group_payload(group["name"], ip_list)
-            )
+        async with self._write_lock:
+            return await self._async_modify_group(group_id, change)
 
     async def async_remove_ip(self, group_id: str, ip: str) -> Any:
         """Quita una IP de un grupo existente (lee + reenvía el grupo entero).
 
         Si era la última, no se toca nada: Omada no admite grupos IP vacíos.
         """
-        async with self._write_lock:
-            group = await self.async_get_ip_group(group_id)
+
+        def change(group: dict[str, Any]) -> list[dict[str, Any]] | None:
             current = group.get("ipList") or []
             ip_list = [entry for entry in current if entry.get("ip") != ip]
             if len(ip_list) == len(current):
                 _LOGGER.debug("La IP %s no está en el grupo %s: nada que quitar", ip, group_id)
-                return group
-            return await self._async_patch_group(
-                group_id, self._build_group_payload(group["name"], ip_list)
-            )
+                return None
+            return ip_list
 
-    async def _async_patch_group(self, group_id: str, payload: dict[str, Any]) -> Any:
-        """El PATCH en sí; quien llama ya tiene self._write_lock."""
-        return await self._async_request(
-            "PATCH", self._groups_path(f"/{GROUP_TYPE_IP}/{group_id}"), json_body=payload
-        )
+        async with self._write_lock:
+            return await self._async_modify_group(group_id, change)
+
+    async def _async_modify_group(
+        self,
+        group_id: str,
+        change: Callable[[dict[str, Any]], list[dict[str, Any]] | None],
+        name: str | None = None,
+    ) -> Any:
+        """Lee el grupo, le aplica `change` y lo manda entero.
+
+        `change` devuelve la lista nueva de IPs, o None si no hay nada que
+        cambiar. Tras un fallo de red se repite todo una vez, leyendo otra vez:
+        si el primer PATCH sí había entrado, ya no queda nada que hacer. Quien
+        llama ya tiene self._write_lock.
+        """
+        retry = True
+        while True:
+            group = await self.async_get_ip_group(group_id)
+            ip_list = change(group)
+            if ip_list is None:
+                return group
+            payload = self._build_group_payload(name or group["name"], ip_list)
+            try:
+                return await self._async_request(
+                    "PATCH", self._groups_path(f"/{GROUP_TYPE_IP}/{group_id}"), json_body=payload
+                )
+            except OmadaConnectionError as err:
+                if not retry:
+                    raise
+                retry = False
+                _LOGGER.debug("Fallo de red al cambiar el grupo (%s), se lee y se repite", err)
 
     @staticmethod
     def _build_group_payload(name: str, ip_list: list[dict[str, Any]]) -> dict[str, Any]:
-        """El grupo entero, como lo pide la Open API para crear y modificar."""
+        """El grupo entero, como lo pide la Open API, con las IPs en orden."""
         if not ip_list:
             raise OmadaEmptyGroupError(EMPTY_GROUP_MESSAGE)
         normalized = []
         for entry in ip_list:
             item: dict[str, Any] = {"ip": entry["ip"], "mask": entry.get("mask", 32)}
-            # Sin descripción, sin el campo: vacía no la admite.
-            if entry.get("description"):
-                item["description"] = entry["description"]
+            # Sin descripción, sin el campo: vacía no la admite. Los espacios
+            # de los extremos (los añade el teclado del móvil), fuera.
+            if description := (entry.get("description") or "").strip():
+                item["description"] = description
             normalized.append(item)
+        normalized.sort(key=_ip_order)
         return {"name": name, "type": GROUP_TYPE_IP, "ipList": normalized}

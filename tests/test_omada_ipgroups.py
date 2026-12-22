@@ -459,6 +459,47 @@ def test_cliente_http() -> None:
         comprobar({"10.0.0.61", "10.0.0.62"} <= {e["ip"] for e in ctrl.grupos["g1"]["ipList"]},
                   "dos add_ip a la vez: entran los dos")
 
+        # PATCH con fallo de red: se relee el grupo y se rehace el cambio.
+        ips = lambda: [e["ip"] for e in ctrl.grupos["g1"]["ipList"]]
+        normal = ctrl.responder
+        averias: list[str] = []
+
+        def con_averia(method, url, params, cuerpo, headers):
+            if method != "PATCH" or not averias:
+                return normal(method, url, params, cuerpo, headers)
+            if averias.pop(0) == "aplicado":
+                normal(method, url, params, cuerpo, headers)
+            else:  # no llega, y entretanto alguien cambia el grupo en la web
+                ctrl.grupos["g1"]["ipList"] = [e for e in ctrl.grupos["g1"]["ipList"] if e["ip"] != "10.0.0.61"]
+                ctrl.grupos["g1"]["ipList"].append({"ip": "10.0.0.63", "mask": 32})
+            return aiohttp.ClientConnectionError("cortado")
+
+        ctrl.responder = con_averia
+        averias[:] = ["perdido"]
+        await c.async_add_ip("g1", "10.0.0.64")
+        comprobar({"10.0.0.63", "10.0.0.64"} <= set(ips()) and "10.0.0.61" not in ips(),
+                  f"al repetir un cambio no deshace lo que se hizo en la web ({ips()})")
+        averias[:] = ["aplicado"]
+        antes = len(ctrl.patches())
+        await c.async_remove_ip("g1", "10.0.0.64")
+        comprobar("10.0.0.64" not in ips() and len(ctrl.patches()) == antes + 1,
+                  "si el primero sí había entrado, no lo manda otra vez")
+        ctrl.responder = normal
+
+        # Orden, espacios y huecos reservados.
+        await c.async_add_ip("g1", "10.0.0.9", description=" Tele ")
+        comprobar(ips() == sorted(ips(), key=lambda i: int(i.split(".")[-1])) and ips()[0] == "10.0.0.9"
+                  and ctrl.grupos["g1"]["ipList"][0]["description"] == "Tele",
+                  f"la lista va ordenada por IP y la descripción sin espacios de más ({ips()})")
+
+        # Lo que nunca debe salir en el registro ni en un error.
+        raro = api.OmadaOpenApiClient("10.0.0.1", OMADAC, "cli/raro", "se+creto/1", "Casa",
+                                      session_factory=lambda: SesionFalsa(ctrl))
+        raro._access_token, raro._refresh_token = "AT-x", "RT-x"
+        texto = raro._safe(f"/{OMADAC}/token?client_id=cli%2Fraro&client_secret=se%2Bcreto%2F1&refresh_token=RT-x se+creto/1 AT-x")
+        comprobar(not any(s in texto for s in (OMADAC, "cli%2Fraro", "se%2Bcreto", "se+creto", "RT-x", "AT-x")),
+                  f"las credenciales se tapan también dentro de una URL ({texto})")
+
         # Lo que nunca debe ir en las peticiones: el secret en la URL de datos.
         comprobar(all(SECRETO not in str(p) for p in ctrl.peticiones),
                   "el Client Secret solo viaja al pedir el token")
@@ -869,15 +910,17 @@ async def _recorrido(directorio: Path) -> None:
                   "cuando vuelve el controlador, la IP entra")
         temporal.RETRY_DELAY = 60
 
-        # Grupo borrado mientras la IP estaba fuera: se olvida sin error.
+        # Grupo borrado mientras la IP estaba fuera: el botón da error y el
+        # apunte se queda (una lectura suelta sin el grupo no basta, §15).
         gid = nuevo["groupId"]
         await hass.services.async_call(
             DOMINIO, "remove_ip_temporarily", {"group_id": gid, "ip": "10.0.0.30"}, blocking=True
         )
         controlador.grupos.pop(gid)
-        await coord.temporales.async_restore(gid)
-        comprobar(not coord.temporales.records(gid) and bool(registros.con("ya no existe", "10.0.0.30")),
-                  "si el grupo ya no existe, se olvida el apunte con un aviso")
+        comprobar(await _falla(coord.temporales.async_restore(gid)) and coord.temporales.records(gid),
+                  "si el grupo no sale, «Volver a añadir» da error y no olvida la IP")
+        await hass.services.async_call(DOMINIO, "remove_ip", {"group_id": gid, "ip": "10.0.0.30"}, blocking=True)
+        comprobar(not coord.temporales.records(gid), "y remove_ip borra el apunte aunque el grupo ya no exista")
         await coord.async_refresh()
         await hass.async_block_till_done()
 
@@ -981,11 +1024,56 @@ async def _recorrido(directorio: Path) -> None:
                   "controlador caído: las entidades pasan a no disponibles")
         errores = registros.con("Error consultando grupos IP")
         comprobar(len(errores) == 1, f"y avisa una sola vez, no en cada sondeo ({len(errores)})")
+        comprobar(not registros.con("Fallo de red"), "ni un aviso de reintento por sondeo")
         controlador.caido = False
         await coord.async_refresh()
         await hass.async_block_till_done()
         comprobar(hass.states.get(sensor_g1).state not in ("unavailable", "unknown"),
                   "cuando vuelve, las entidades vuelven a estar disponibles")
+
+        # Credenciales rechazadas en marcha: a la tercera las pide, sin parar.
+        def pide_datos() -> list:
+            return [f for f in hass.config_entries.flow.async_progress_by_handler(DOMINIO)
+                    if f["context"]["source"] == "reauth"]
+
+        controlador.clave_mala = True
+        controlador.caducar_tokens()
+        controlador.refresh_tokens.clear()
+        for _ in range(2):
+            await coord.async_refresh()
+        await hass.async_block_till_done()
+        comprobar(not pide_datos(), "dos rechazos de las credenciales: aún no pide nada")
+        for _ in range(3):
+            await coord.async_refresh()
+        await hass.async_block_till_done()
+        comprobar(len(pide_datos()) == 1, f"a la tercera pide las credenciales, una vez ({len(pide_datos())})")
+        controlador.clave_mala = False
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        comprobar(coord.last_update_success, "y si las vuelve a aceptar, sigue sola")
+        for flujo in pide_datos():
+            hass.config_entries.flow.async_abort(flujo["flow_id"])
+
+        # Solo administradores (las automatizaciones no llevan usuario).
+        from homeassistant.core import Context
+        from homeassistant.exceptions import Unauthorized
+
+        # El primero que se crea es el propietario: que sea el administrador.
+        jefe = await hass.auth.async_create_user("Jefe", group_ids=["system-admin"])
+        normal = await hass.auth.async_create_user("Normal", group_ids=["system-users"])
+        for servicio, datos in (("add_ip", {"ip": "10.0.0.77"}), ("restore_ips", {}),
+                                ("remove_ip_temporarily", {"ip": "10.0.0.51"}), ("delete_group", {})):
+            try:
+                await hass.services.async_call(DOMINIO, servicio, {"group_id": "g1", **datos},
+                                               blocking=True, context=Context(user_id=normal.id))
+                negado = False
+            except Unauthorized:
+                negado = True
+            comprobar(negado and "g1" in controlador.grupos and "10.0.0.77" not in en_g1(),
+                      f"{servicio}: un usuario sin permisos de administrador no puede")
+        await hass.services.async_call(DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.0.77"},
+                                       blocking=True, context=Context(user_id=jefe.id))
+        comprobar("10.0.0.77" in en_g1(), "un administrador sí")
 
         # ── Validación de IPs en servicios y botones ──
         print("\n  · validación de IPs")
@@ -995,9 +1083,9 @@ async def _recorrido(directorio: Path) -> None:
         red = next((e for e in controlador.grupos["g1"]["ipList"] if e["ip"] == "10.0.1.0"), {})
         comprobar(red.get("mask") == 24, f"una IP en CIDR se guarda con su máscara aparte ({red})")
         await hass.services.async_call(
-            DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.2.0", "mask": "16"}, blocking=True
+            DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.2.0.0", "mask": "16"}, blocking=True
         )
-        red = next((e for e in controlador.grupos["g1"]["ipList"] if e["ip"] == "10.0.2.0"), {})
+        red = next((e for e in controlador.grupos["g1"]["ipList"] if e["ip"] == "10.2.0.0"), {})
         comprobar(red.get("mask") == 16, f"la máscara como texto se convierte a número ({red})")
         comprobar(await invalida(hass.services.async_call(
             DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.0.300"}, blocking=True)),
@@ -1005,6 +1093,19 @@ async def _recorrido(directorio: Path) -> None:
         comprobar(await invalida(hass.services.async_call(
             DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.3.0/24", "mask": 16}, blocking=True)),
                   "CIDR y máscara que no coinciden: se rechaza")
+        for dato in ({"ip": "10.0.0.50/24"}, {"ip": "10.0.0.50", "mask": 24}, {"ip": "0.0.0.0/0"},
+                     {"ip": "10.0.0.0", "mask": 0}):
+            comprobar(await invalida(hass.services.async_call(
+                DOMINIO, "add_ip", {"group_id": "g1", **dato}, blocking=True)),
+                      f"{dato}: se rechaza, metería una red entera")
+        await hass.services.async_call("text", "set_value", {"entity_id": ip, "value": "10.0.0.50/24"}, blocking=True)
+        mensaje = await _error(hass.services.async_call(
+            "button", "press", {"entity_id": _entidad(hass, "button", f"{eid}_g1_add_ip_button")}, blocking=True))
+        comprobar("256 direcciones" in (mensaje or "") and "escribe 10.0.0.50" in mensaje and "10.0.0.50" not in en_g1(),
+                  f"el botón explica por qué no la añade ({mensaje})")
+        await hass.services.async_call(DOMINIO, "add_ip", {"group_id": "g1", "ip": "10.0.0.50"}, blocking=True)
+        await hass.services.async_call(DOMINIO, "remove_ip", {"group_id": "g1", "ip": "10.0.0.50/24"}, blocking=True)
+        comprobar("10.0.0.50" not in en_g1(), "al quitar sí se admite con la máscara")
         comprobar(await invalida(hass.services.async_call(
             DOMINIO, "create_group", {"name": "X", "ips": [{"ip": "hola"}]}, blocking=True)),
                   "create_group con una IP mala: se rechaza")
@@ -1320,8 +1421,15 @@ async def _recorrido_aviso(directorio: Path) -> None:
 
         # ── Alguien ocupa su hueco ──
         print("\n  · el grupo se llena mientras está fuera")
+        async def ocupar(ip: str) -> None:
+            """Como si la añadieran en la web de Omada."""
+            controlador.grupos["g1"]["ipList"].append({"ip": ip, "mask": 32})
+
         await quitar(4)
-        await anadir("10.0.0.99")
+        mensaje = await _error(anadir("10.0.0.99")) or ""
+        comprobar("quitadas temporalmente" in mensaje and len(controlador.grupos["g1"]["ipList"]) == 15,
+                  f"desde HA no se puede ocupar su hueco ({mensaje})")
+        await ocupar("10.0.0.99")
         await reintentar()
         comprobar(not dentro() and notificacion() is None and not mensajes,
                   "4 minutos tarde: se reintenta, aún sin avisar")
@@ -1346,7 +1454,7 @@ async def _recorrido_aviso(directorio: Path) -> None:
 
         # Alguien la devuelve a mano y la quita otro rato antes del reintento.
         await quitar(6)
-        await anadir("10.0.0.99")
+        await ocupar("10.0.0.99")
         await reintentar()
         atascada = notificacion() is not None
         await sacar("10.0.0.99")
@@ -1436,11 +1544,90 @@ async def _recorrido_aviso(directorio: Path) -> None:
         await recargar()
         comprobar(dentro() and notificacion() is None, "y la carga nueva la devuelve")
 
+        # ── Cambiar de idea con la IP fuera ──
+        print("\n  · cambiar el plazo o quitarla del todo")
+        await quitar(-10)
+        antes = gestor().records("g1")[0]["description"]
+        await hass.services.async_call(
+            DOMINIO, "remove_ip_temporarily", {"group_id": "g1", "ip": una, "minutes": 120}, blocking=True)
+        falta = dt_util.parse_datetime(gestor().records("g1")[0]["restore_at"]) - dt_util.utcnow()
+        comprobar(timedelta(minutes=119) < falta < timedelta(minutes=121) and not dentro()
+                  and gestor().records("g1")[0]["description"] == antes,
+                  f"quitarla otra vez cambia el plazo ({falta})")
+        await sacar(una)
+        comprobar(not gestor().records("g1") and ("g1", una) not in gestor()._timers and not dentro(),
+                  "remove_ip cancela la vuelta")
+        await hass.services.async_call(
+            DOMINIO, "add_ip", {"group_id": "g1", "ip": una, "description": "Equipo_prueba"}, blocking=True)
+        # Quitarla del todo mientras está volviendo: gana lo último.
+        await quitar(0)
+        gestor()._cancel("g1", una)
+        controlador.retardo = 0.02
+        await asyncio.gather(gestor()._async_expired("g1", una, dt_util.utcnow()), sacar(una))
+        controlador.retardo = 0.0
+        comprobar(not dentro() and not gestor().records("g1"), "también si justo estaba volviendo")
+        await hass.services.async_call(
+            DOMINIO, "add_ip", {"group_id": "g1", "ip": una, "description": "Equipo_prueba"}, blocking=True)
+
+        # ── Se pierde la respuesta al quitarla ──
+        print("\n  · se pierde la respuesta al quitarla")
+        normal = controlador.responder
+
+        def averia(aplicar: bool, luego_caido: bool):
+            def responder(method, url, params, cuerpo, headers):
+                import aiohttp
+
+                if method != "PATCH":
+                    return normal(method, url, params, cuerpo, headers)
+                if aplicar:
+                    normal(method, url, params, cuerpo, headers)
+                controlador.caido = luego_caido
+                return aiohttp.ClientConnectionError("cortado")
+            return responder
+
+        def pedir(minutos: int):
+            return hass.services.async_call(DOMINIO, "remove_ip_temporarily",
+                                            {"group_id": "g1", "ip": una, "minutes": minutos}, blocking=True)
+
+        for aplicar, caido, minutos, queda, que in (
+            (True, True, 10, True, "aplicada y sin respuesta: queda apuntada y volverá"),
+            (False, True, 0, True, "sin saber si salió y sin plazo: queda apuntada"),
+            (False, False, 10, True, "sigue dentro pero podría aplicarse: queda apuntada"),
+            (False, False, 0, False, "sigue dentro y sin plazo: no se apunta"),
+        ):
+            controlador.responder = averia(aplicar, caido)
+            mensaje = await _error(pedir(minutos)) or ""
+            controlador.responder, controlador.caido = normal, False
+            comprobar(bool(mensaje) and bool(gestor().records("g1")) is queda
+                      and ((("g1", una) in gestor()._timers) is (queda and minutos > 0)), f"{que} ({mensaje[:70]!r})")
+            if queda:
+                await hass.services.async_call(DOMINIO, "restore_ips", {"group_id": "g1", "ip": una}, blocking=True)
+            dentro_veces = [e["ip"] for e in controlador.grupos["g1"]["ipList"]].count(una)
+            comprobar(dentro_veces == 1 and not gestor().records("g1"), "  y acaba en el grupo, una sola vez")
+
+        # ── El sensor sigue a la vista con el controlador caído ──
+        await quitar(-10)
+        controlador.caido = True
+        await entrada.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        fuera = hass.states.get(_entidad(hass, "sensor", f"{eid}_g1_temp_removed"))
+        comprobar(fuera.state == "1", f"controlador caído: «Quitadas temporalmente» sigue diciendo 1 ({fuera.state})")
+        controlador.caido = False
+        await hass.services.async_call(DOMINIO, "restore_ips", {"group_id": "g1", "ip": una}, blocking=True)
+
         # ── El grupo ya no existe ──
         print("\n  · el grupo ya no existe")
         mensajes.clear()
         await quitar(0)
         grupo = controlador.grupos.pop("g1")
+        await reintentar()
+        comprobar(bool(gestor().records("g1")) and not mensajes, "una lectura sin el grupo no basta para olvidar la IP")
+        await poner_hora(6)
+        otros = {g: controlador.grupos.pop(g) for g in list(controlador.grupos)}
+        await reintentar()
+        comprobar(bool(gestor().records("g1")), "ni una lista vacía, por mucho retraso que lleve")
+        controlador.grupos.update(otros)
+        mensajes.clear()
         await reintentar()
         texto = notificacion(f"sin_grupo_{una}") or ""
         comprobar("«Invitados» ya no existe" in texto and una in texto and len(mensajes) == 1
@@ -1452,7 +1639,7 @@ async def _recorrido_aviso(directorio: Path) -> None:
         print("\n  · borrar la integración con una IP atascada")
         await anadir(una)
         await quitar(6)
-        await anadir("10.0.0.99")
+        await ocupar("10.0.0.99")
         await reintentar()
         comprobar(notificacion() is not None, "atascada otra vez")
         await hass.config_entries.async_remove(eid)

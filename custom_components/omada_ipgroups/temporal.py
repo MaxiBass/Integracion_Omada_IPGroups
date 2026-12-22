@@ -9,9 +9,13 @@ un reinicio de HA no hace perder qué hay que devolver. Si se quitó con
 límite de tiempo, vuelve sola al cumplirse; si en ese momento no puede (el
 controlador no responde, el grupo está lleno...), se reintenta cada minuto
 hasta que entre y, a los 5 minutos, se avisa (DECISIONES §14).
+
+Añadir o quitar una IP del todo también pasa por aquí: lo primero no puede
+ocupar el hueco de una que tiene que volver, y lo segundo cancela su vuelta.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from functools import partial
 import logging
@@ -86,6 +90,8 @@ def _reason(err: BaseException) -> str:
         return "el controlador no responde"
     if isinstance(err, OmadaGroupFullError):
         return "el grupo está lleno (Omada admite 16 IPs por grupo). Quita una y volverá sola"
+    if isinstance(err, OmadaGroupNotFoundError):
+        return "el controlador no muestra ese grupo"
     if isinstance(err, OmadaApiError):
         return f"el controlador no lo acepta: {err}"
     return f"error inesperado ({type(err).__name__}), el detalle está en el registro"
@@ -122,6 +128,9 @@ class TemporaryRemovals:
         # (group_id, ip) que no pueden volver -> por qué
         self._stuck: dict[tuple[str, str], str] = {}
         self._unloaded = False
+        # Quitar, devolver y olvidar una IP, de uno en uno: si no, quitarla del
+        # todo mientras está volviendo la dejaría dentro.
+        self._lock = asyncio.Lock()
 
     async def async_load(self) -> None:
         """Lee el registro. No programa ninguna vuelta: eso es async_start."""
@@ -160,28 +169,40 @@ class TemporaryRemovals:
         """Saca una IP del grupo y la apunta para devolverla después.
 
         Con `minutes` (> 0) vuelve sola pasado ese tiempo; sin él, solo al
-        llamar a async_restore.
+        llamar a async_restore. Si ya estaba fuera, cambia el plazo.
         """
+        async with self._lock:
+            await self._async_remove_locked(group_id, ip, minutes)
+
+    async def _async_remove_locked(self, group_id: str, ip: str, minutes: int | None) -> None:
         client = self._coordinator.client
         try:
             group = await client.async_get_ip_group(group_id)
         except OmadaApiError as err:
             raise HomeAssistantError(f"Error leyendo el grupo: {err}") from err
         entry = next((e for e in group.get("ipList") or [] if e.get("ip") == ip), None)
+        now = dt_util.utcnow()
+        restore_at = (now + timedelta(minutes=minutes)).isoformat() if minutes else None
+        if entry is None and (record := self._data.get(group_id, {}).get(ip)):
+            record["restore_at"] = restore_at
+            record.pop("notified", None)
+            await self._async_save()
+            self._schedule(group_id, ip)
+            self._coordinator.async_update_listeners()
+            return
         if entry is None:
             raise HomeAssistantError(f"La IP {ip} no está en el grupo {group.get('name')}")
         if len(group.get("ipList") or []) <= 1:
             # Omada no admite grupos IP vacíos: ni se apunta ni se pide nada.
             raise HomeAssistantError(EMPTY_GROUP_MESSAGE)
 
-        now = dt_util.utcnow()
         record = {
             "ip": ip,
             "mask": entry.get("mask", 32),
             "description": entry.get("description") or "",
             "group_name": group.get("name") or group_id,
             "removed_at": now.isoformat(),
-            "restore_at": (now + timedelta(minutes=minutes)).isoformat() if minutes else None,
+            "restore_at": restore_at,
         }
         # Se apunta antes de quitarla: si HA se cayera justo después de la
         # petición, la IP seguiría constando como pendiente de devolver.
@@ -190,11 +211,57 @@ class TemporaryRemovals:
         try:
             await client.async_remove_ip(group_id, ip)
         except OmadaApiError as err:
-            await self._async_forget(group_id, ip)
-            raise HomeAssistantError(f"Error quitando la IP: {err}") from err
+            if not await self._async_is_out(group_id, ip, err, bool(minutes)):
+                await self._async_forget(group_id, ip)
+                raise HomeAssistantError(f"Error quitando la IP: {err}") from err
+            # Puede haber salido aunque la respuesta se perdiera: el apunte se
+            # queda y la vuelta se programa. Si no salió, volver no hace nada.
+            self._schedule(group_id, ip)
+            self._coordinator.async_update_listeners()
+            raise HomeAssistantError(
+                f"No se sabe si {ip} ha salido del grupo ({err}). Por si acaso queda apuntada"
+                + (" y volverá a su hora" if minutes else ": pulsa «Volver a añadir» al acabar")
+            ) from err
 
         self._schedule(group_id, ip)
         self._coordinator.async_update_listeners()
+
+    async def _async_is_out(
+        self, group_id: str, ip: str, err: OmadaApiError, comes_back: bool
+    ) -> bool:
+        """Tras un error al quitarla, si está fuera del grupo o puede estarlo."""
+        try:
+            group = await self._coordinator.client.async_get_ip_group(group_id)
+        except OmadaApiError:
+            return True
+        if not any(e.get("ip") == ip for e in group.get("ipList") or []):
+            return True
+        # Sigue dentro, pero sin respuesta aún podría aplicarse. Con hora de
+        # volver el apunte no estorba; sin ella se quedaría para siempre.
+        return comes_back and isinstance(err, OmadaConnectionError)
+
+    async def async_add_ip(
+        self, group_id: str, ip: str, mask: int = 32, description: str = ""
+    ) -> None:
+        """Añade una IP al grupo sin ocupar el hueco de las que van a volver."""
+        pending = self._data.get(group_id, {})
+        reserved = 0 if ip in pending else sum(1 for r in pending.values() if r.get("restore_at"))
+        await self._coordinator.client.async_add_ip(
+            group_id, ip, mask=mask, description=description, reserved=reserved
+        )
+
+    async def async_remove_for_good(self, group_id: str, ip: str) -> None:
+        """Quita una IP del grupo del todo: si estaba fuera un rato, ya no vuelve."""
+        async with self._lock:
+            pending = ip in self._data.get(group_id, {})
+            try:
+                await self._coordinator.client.async_remove_ip(group_id, ip)
+            except OmadaGroupNotFoundError:
+                if not pending:
+                    raise
+            if pending:
+                await self._async_forget(group_id, ip)
+                self._coordinator.async_update_listeners()
 
     async def async_restore(self, group_id: str, ip: str | None = None) -> None:
         """Devuelve al grupo una IP quitada temporalmente, o todas las del grupo."""
@@ -212,10 +279,11 @@ class TemporaryRemovals:
     # ------------------------------------------------------------------
 
     async def _async_restore_one(self, group_id: str, ip: str) -> None:
-        record = self._data[group_id][ip]
-        client = self._coordinator.client
-        group_exists = True
-        try:
+        async with self._lock:
+            record = self._data.get(group_id, {}).get(ip)
+            if record is None:
+                return  # la han quitado del todo mientras esperaba
+            client = self._coordinator.client
             # async_add_ip no duplica: si alguien la volvió a añadir a mano,
             # no hace nada y aquí solo se borra el apunte.
             await client.async_add_ip(
@@ -225,20 +293,12 @@ class TemporaryRemovals:
             # si no, se perdería para siempre (lo que pasaba cuando dos
             # cambios a la vez se pisaban).
             group = await client.async_get_ip_group(group_id)
-        except OmadaGroupNotFoundError:
-            _LOGGER.warning(
-                "El grupo %s ya no existe: no se puede devolver la IP %s, se olvida", group_id, ip
-            )
-            group_exists = False
-        else:
             if not any(e.get("ip") == ip for e in group.get("ipList") or []):
                 raise OmadaApiError(f"la IP {ip} no consta en el grupo tras añadirla")
-        await self._async_forget(group_id, ip)
+            await self._async_forget(group_id, ip)
         self._coordinator.async_update_listeners()
         await self._coordinator.async_refresh()
-        if not group_exists:
-            await self._async_report_lost(group_id, record)
-        elif record.get("notified"):
+        if record.get("notified"):
             await self._async_send(f"✅ Omada: {_name(record)} ya ha vuelto a su grupo.")
 
     @callback
@@ -272,6 +332,23 @@ class TemporaryRemovals:
         except Exception as err:  # noqa: BLE001 - nunca perder el reintento
             if self._unloaded:
                 # Recargada a medias: de esta IP ya se encarga la carga nueva.
+                return
+            if (
+                isinstance(err, OmadaGroupNotFoundError)
+                and err.others
+                and _is_late(self._data.get(group_id, {}).get(ip, {}))
+            ):
+                # Salen los demás grupos y este lleva 5 minutos sin salir: lo
+                # han borrado. Una lectura suelta sin él no basta (§15).
+                _LOGGER.warning(
+                    "El grupo %s ya no existe: no se puede devolver la IP %s, se olvida",
+                    group_id,
+                    ip,
+                )
+                record = self._data[group_id][ip]
+                await self._async_forget(group_id, ip)
+                self._coordinator.async_update_listeners()
+                await self._async_report_lost(group_id, record)
                 return
             if isinstance(err, OmadaApiError):
                 _LOGGER.warning(

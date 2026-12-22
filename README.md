@@ -38,8 +38,9 @@ Historial de decisiones y de la revisión: [`docs/DECISIONES.md`](docs/DECISIONE
   última IP de un grupo no se puede quitar (hay que borrar el grupo).
 - Servicios `omada_ipgroups.create_group`, `update_group`, `delete_group`,
   `add_ip`, `remove_ip`, `remove_ip_temporarily` y `restore_ips`, para
-  automatizaciones. Las IPs son IPv4 y admiten CIDR («10.0.0.0/24»); una IP
-  mal escrita se rechaza antes de llegar al controlador.
+  automatizaciones (y, a mano, solo para administradores). Las IPs son IPv4 y
+  admiten CIDR («10.0.0.0/24»); una IP mal escrita se rechaza antes de llegar al
+  controlador, y también «10.0.0.50/24», que es la red entera y no un equipo.
 
 Solo gestiona grupos de tipo IP; los de MAC, puertos o países se ignoran.
 

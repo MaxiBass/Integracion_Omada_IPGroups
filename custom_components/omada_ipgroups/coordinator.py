@@ -9,13 +9,17 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import OmadaApiError, OmadaOpenApiClient
+from .api import OmadaApiError, OmadaAuthError, OmadaOpenApiClient
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 
 if TYPE_CHECKING:
     from .temporal import TemporaryRemovals
 
 _LOGGER = logging.getLogger(__name__)
+
+# Sondeos seguidos con las credenciales rechazadas antes de pedir otras: uno
+# suelto puede ser el controlador arrancando.
+AUTH_FAILURES_TO_REAUTH = 3
 
 
 class OmadaIPGroupsCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -34,10 +38,19 @@ class OmadaIPGroupsCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]])
         self.client = client
         # Lo crea async_setup_entry tras el primer sondeo (ver temporal.py).
         self.temporales: TemporaryRemovals | None = None
+        self._auth_failures = 0
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         try:
             groups = await self.client.async_get_ip_groups()
+        except OmadaAuthError as err:
+            # No se da ConfigEntryAuthFailed: pararía el sondeo, y si el
+            # controlador vuelve a aceptarlas no se arreglaría solo.
+            self._auth_failures += 1
+            if self._auth_failures == AUTH_FAILURES_TO_REAUTH:
+                self.config_entry.async_start_reauth(self.hass)
+            raise UpdateFailed(f"Error consultando grupos IP: {err}") from err
         except OmadaApiError as err:
             raise UpdateFailed(f"Error consultando grupos IP: {err}") from err
+        self._auth_failures = 0
         return {group["groupId"]: group for group in groups}
