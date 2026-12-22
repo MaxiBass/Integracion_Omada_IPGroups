@@ -1194,8 +1194,25 @@ async def _recorrido(directorio: Path) -> None:
 
         # ── Grupo borrado: su dispositivo se puede eliminar desde HA ──
         print("\n  · grupo borrado")
-        await _pulsar(hass, f"{entrada.entry_id}_g2_delete_group_button")
-        comprobar("g2" not in controlador.grupos, "el botón borra el grupo en el controlador")
+        from custom_components.omada_ipgroups import button as modulo_boton
+
+        borrar = f"{entrada.entry_id}_g2_delete_group_button"
+        reloj = [1000.0]
+        reloj_real = modulo_boton._monotonic
+        modulo_boton._monotonic = lambda: reloj[0]
+        try:
+            aviso = await _error(_pulsar(hass, borrar))
+            comprobar(aviso is not None and "pulsa otra vez" in aviso and "g2" in controlador.grupos,
+                      f"la primera pulsación de «Borrar este grupo» solo avisa ({aviso})")
+            reloj[0] += modulo_boton.CONFIRM_DELETE_SECONDS + 1
+            aviso = await _error(_pulsar(hass, borrar))
+            comprobar(aviso is not None and "g2" in controlador.grupos,
+                      "pasado el plazo, la segunda pulsación vuelve a pedir confirmación")
+            reloj[0] += 5
+            comprobar(await _error(_pulsar(hass, borrar)) is None and "g2" not in controlador.grupos,
+                      "la segunda pulsación dentro del plazo borra el grupo en el controlador")
+        finally:
+            modulo_boton._monotonic = reloj_real
         quitar_dev = getattr(integracion, "async_remove_config_entry_device", None)
         dev_g2 = registro.async_get_device_by_identifier((DOMINIO, f"{entrada.entry_id}_g2"), entrada.entry_id)
         dev_g1 = registro.async_get_device_by_identifier((DOMINIO, f"{entrada.entry_id}_g1"), entrada.entry_id)

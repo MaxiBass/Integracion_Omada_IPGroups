@@ -27,7 +27,8 @@ Historial de decisiones y de la revisión: [`docs/DECISIONES.md`](docs/DECISIONE
     «Minutos fuera del grupo» (60 por defecto; 0 = no vuelve sola), el botón
     «Volver a añadir» y el sensor «Quitadas temporalmente», con cuándo
     vuelve cada IP,
-  - el botón «Borrar este grupo».
+  - el botón «Borrar este grupo», que pide confirmación: la primera
+    pulsación solo avisa y hay que volver a pulsarlo antes de 15 s.
 - Una **notificación** si una IP quitada temporalmente no puede volver a su
   hora, con el motivo: el grupo se ha llenado (Omada admite 16 IPs por grupo),
   el controlador no responde... Sale a los 5 minutos y se quita sola cuando la

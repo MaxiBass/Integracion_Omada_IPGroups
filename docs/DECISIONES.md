@@ -725,3 +725,20 @@ ni se ha visto el aviso en real.
 
 Probado con el controlador simulado, en HA 2026.12.3 y 2026.11.0. No se ha
 mandado nada al controlador de casa.
+
+## 16. «Borrar este grupo» pide confirmación (v0.7.1, diciembre de 2026)
+
+Un botón de HA no puede abrir un diálogo, y pulsarlo sin querer borraba el
+grupo en el controlador al instante. Ahora la **primera pulsación solo avisa**
+(«Para borrar el grupo «X», pulsa otra vez «Borrar este grupo» antes de
+15 s») y no borra nada; la **segunda, dentro de esos 15 s**, lo borra. Pasado
+el plazo, vuelve a pedir confirmación.
+
+- El aviso es un error de HA (`HomeAssistantError`): en el panel sale como
+  mensaje emergente. Una automatización que pulse el botón se para ahí.
+- El plazo vive en memoria (`CONFIRM_DELETE_SECONDS` en `button.py`): un
+  reinicio o recargar la integración lo anula, que es lo prudente.
+- El servicio `omada_ipgroups.delete_group` no cambia: no pide confirmación
+  (es para automatizaciones y scripts, y desde la v0.7.0 solo lo usan
+  administradores).
+

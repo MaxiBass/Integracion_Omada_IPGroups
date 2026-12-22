@@ -3,6 +3,7 @@
 externos)."""
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from homeassistant.components.button import ButtonEntity
@@ -21,6 +22,10 @@ from .util import parse_new_ipv4
 
 if TYPE_CHECKING:
     from . import OmadaConfigEntry
+
+# «Borrar este grupo» pide una segunda pulsación en este plazo (segundos).
+CONFIRM_DELETE_SECONDS = 15
+_monotonic = time.monotonic  # aparte para que las pruebas puedan mover el reloj
 
 
 async def async_setup_entry(
@@ -148,7 +153,21 @@ class OmadaDeleteGroupButton(OmadaGroupEntity, ButtonEntity):
     _attr_icon = "mdi:folder-remove"
     _attr_name = "Borrar este grupo"
 
+    _armed_until: float | None = None
+
     async def async_press(self) -> None:
+        # Un botón no puede abrir un diálogo: la primera pulsación solo avisa
+        # y la segunda, dentro del plazo, borra. El servicio delete_group
+        # (automatizaciones) no pide confirmación.
+        now = _monotonic()
+        if self._armed_until is None or now > self._armed_until:
+            self._armed_until = now + CONFIRM_DELETE_SECONDS
+            name = (self._group or {}).get("name") or self._group_id
+            raise HomeAssistantError(
+                f"Para borrar el grupo «{name}», pulsa otra vez «Borrar este grupo» "
+                f"antes de {CONFIRM_DELETE_SECONDS} s"
+            )
+        self._armed_until = None
         try:
             await self.coordinator.client.async_delete_ip_group(self._group_id)
         except OmadaApiError as err:
