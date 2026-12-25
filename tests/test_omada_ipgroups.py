@@ -245,15 +245,22 @@ class _RespuestaFalsa:
 
 
 class SesionFalsa:
-    """Una sesión de aiohttp que habla con el ControladorFalso."""
+    """Una sesión propia de aiohttp que habla con el ControladorFalso.
+
+    Como la de verdad: close() cierra también su conector y detach() la da por
+    cerrada pero lo deja abierto; cerrada, ya no admite peticiones.
+    """
 
     def __init__(self, controlador: ControladorFalso) -> None:
         self.controlador = controlador
         self.closed = False
+        self.conector_abierto = True
 
     def request(self, method, url, params=None, json=None, headers=None, ssl=None, **_kw):
         import aiohttp
 
+        if self.closed:
+            raise RuntimeError("Session is closed")
         c = self.controlador
         if c.caido:
             raise aiohttp.ClientConnectionError("el controlador no responde")
@@ -265,6 +272,23 @@ class SesionFalsa:
 
     async def close(self) -> None:
         self.closed = True
+        self.conector_abierto = False
+
+    def detach(self) -> None:
+        self.closed = True
+
+
+class SesionDeHA(SesionFalsa):
+    """La que da async_create_clientsession: el conector es compartido, close()
+    no cierra nada (HA lo cambia por un aviso) y se suelta con detach()."""
+
+    def __init__(self, controlador: ControladorFalso) -> None:
+        super().__init__(controlador)
+        self.conector_abierto = False  # es de HA: no hay que cerrarlo
+        self.cierres = 0
+
+    async def close(self) -> None:
+        self.cierres += 1
 
 
 def instalar_doble(controlador: ControladorFalso) -> None:
@@ -274,9 +298,12 @@ def instalar_doble(controlador: ControladorFalso) -> None:
 
     class ClienteContado(api.OmadaOpenApiClient):
         def __init__(self, *args, **kwargs) -> None:
-            kwargs.setdefault("session_factory", lambda: SesionFalsa(controlador))
             super().__init__(*args, **kwargs)
             controlador.clientes.append(self)
+
+        # Sin session_factory (el formulario), la sesión es del cliente.
+        def _new_session(self):
+            return SesionFalsa(controlador)
 
     integracion.OmadaOpenApiClient = ClienteContado
     config_flow.OmadaOpenApiClient = ClienteContado
@@ -284,8 +311,8 @@ def instalar_doble(controlador: ControladorFalso) -> None:
     # La sesión de HA necesita el componente `network` (resolvedor DNS con
     # zeroconf), que el HA mínimo de estas pruebas no carga.
     def sesion(hass, verify_ssl=True, auto_cleanup=True, **kwargs):
-        assert auto_cleanup is False, "la sesión la tiene que cerrar el cliente"
-        return SesionFalsa(controlador)
+        assert auto_cleanup is False, "la sesión la tiene que soltar el cliente"
+        return SesionDeHA(controlador)
 
     integracion.async_create_clientsession = sesion
 
@@ -505,7 +532,35 @@ def test_cliente_http() -> None:
                   "el Client Secret solo viaja al pedir el token")
         await c.async_close()
 
+    async def sesiones_reales() -> None:
+        """Con sesiones de aiohttp de verdad y el close() cambiado por HA."""
+        from homeassistant.helpers.frame import warn_use
+
+        c = api.OmadaOpenApiClient("10.0.0.1", OMADAC, CLIENT_ID, SECRETO, "Casa")
+        await c.async_close()  # sin abrir: no falla
+        propia = c._session = c._session_factory()
+        conector = propia.connector
+        await c.async_close()
+        comprobar(propia.closed and conector.closed, "la sesión propia se cierra, y su conector también")
+
+        compartido = aiohttp.TCPConnector()
+        de_ha = aiohttp.ClientSession(connector=compartido)
+        de_ha.close = warn_use(de_ha.close, "closes the Home Assistant aiohttp session")
+        c = api.OmadaOpenApiClient("10.0.0.1", OMADAC, CLIENT_ID, SECRETO, "Casa",
+                                   session_factory=lambda: de_ha)
+        c._session = c._session_factory()
+        try:
+            await c.async_close()
+            aviso = None
+        except RuntimeError as err:  # fuera de una integración, warn_use lanza
+            aviso = err
+        comprobar(aviso is None and de_ha.closed and not compartido.closed,
+                  f"la de HA se suelta sin close() y sin cerrar el conector compartido ({aviso})")
+        de_ha.detach()
+        await compartido.close()
+
     asyncio.run(recorrido())
+    asyncio.run(sesiones_reales())
 
 
 # ── Home Assistant real ──────────────────────────────────────────────
@@ -603,7 +658,11 @@ async def _falla(coro) -> bool:
 
 
 def _sesion_cerrada(cliente) -> bool:
-    return cliente._session is None or cliente._session.closed
+    """Sin sesión, o cerrada como toca (la de HA con detach(), la propia con close())."""
+    sesion = cliente._session
+    return sesion is None or (
+        sesion.closed and not sesion.conector_abierto and not getattr(sesion, "cierres", 0)
+    )
 
 
 async def _poner(hass, unique_id: str, valor: str, plataforma: str = "text") -> None:
@@ -1271,7 +1330,9 @@ async def _recorrido(directorio: Path) -> None:
         comprobar(bool(nueva_data) and nueva_data["site_name"] == "Casa" and nueva_data["url"] == "https://10.0.0.9"
                   and resultado["result"].title == "Omada IP Groups (10.0.0.9)",
                   "guarda la URL completa y el site que de verdad se usa")
-        comprobar(_sesion_cerrada(controlador.clientes[-2]), "la sesión de prueba del formulario se cierra")
+        comprobar(type(controlador.clientes[-2]._session) is SesionFalsa
+                  and _sesion_cerrada(controlador.clientes[-2]),
+                  "la sesión de prueba del formulario es propia y se cierra con su conector")
 
         # ── Borrar la integración con una IP fuera ──
         print("\n  · borrar la integración con una IP fuera")
@@ -1294,6 +1355,8 @@ async def _recorrido(directorio: Path) -> None:
                   "el registro de HA nunca muestra el Client Secret ni el ID de Omada")
         tardios = list(dict.fromkeys(registros.con("Detected that custom integration 'omada_ipgroups'")))
         comprobar(not tardios, f"ningún aviso de HA sobre la integración en todo el recorrido {tardios or ''}")
+        cierres = sum(getattr(c._session, "cierres", 0) for c in controlador.clientes)
+        comprobar(cierres == 0, f"nunca se llama a close() de una sesión de HA ({cierres})")
     finally:
         await hass.async_stop(force=True)
         logging.getLogger().removeHandler(registros)

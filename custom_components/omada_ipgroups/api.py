@@ -160,6 +160,8 @@ class OmadaOpenApiClient:
         self._token_expires = 0.0  # time.monotonic() en que caduca
 
         self._session_factory = session_factory or self._new_session
+        # Propia (la del formulario) o de HA: se sueltan distinto (async_close).
+        self._own_session = session_factory is None
         self._session: aiohttp.ClientSession | None = None
 
         # Cambios de grupo (leer + PATCH): de uno en uno. El PATCH reemplaza
@@ -190,9 +192,18 @@ class OmadaOpenApiClient:
         await self._async_resolve_site_id()
 
     async def async_close(self) -> None:
-        """Cierra la sesión HTTP."""
-        if self._session is not None:
+        """Suelta la sesión HTTP.
+
+        La de HA (`session_factory`) comparte conector con el resto de HA: su
+        close() no cierra nada, solo avisa en el registro, y hay que soltarla
+        con detach(). La propia sí se cierra, y con ella su conector.
+        """
+        if self._session is None:
+            return
+        if self._own_session:
             await self._session.close()
+        else:
+            self._session.detach()
 
     # ------------------------------------------------------------------
     # Token

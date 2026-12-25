@@ -423,8 +423,9 @@ a `SESSION_ERROR_CODES` en `api.py`.
   entradas cargadas: dan un error claro) y la entrada guarda el coordinator
   en `entry.runtime_data` en vez de `hass.data`.
 - La sesión HTTP la crea HA (`async_create_clientsession`, con la cookie
-  «unsafe» y el límite de 30 s); la cierra el cliente al descargar o
-  reconectar.
+  «unsafe» y el límite de 30 s); el cliente la suelta con `detach()` al
+  descargar o si no puede arrancar. Hasta la v0.7.1 llamaba a `close()`, que
+  en las sesiones de HA no cierra nada (§17).
 - Clase base `OmadaGroupEntity` y alta común de entidades en `entity.py`
   (antes, el mismo `device_info` en 9 clases y el mismo alta en 5 ficheros).
   Los `unique_id` no cambian; las pruebas comprueban que tras recargar
@@ -742,3 +743,27 @@ el plazo, vuelve a pedir confirmación.
   (es para automatizaciones y scripts, y desde la v0.7.0 solo lo usan
   administradores).
 
+## 17. La sesión de HA se suelta con `detach()` (v0.7.2, diciembre de 2026)
+
+HA avisaba en el registro: «Detected that custom integration 'omada_ipgroups'
+closes the Home Assistant aiohttp session». Las sesiones de
+`async_create_clientsession` comparten el conector con el resto de HA, así que
+HA cambia su `close()` por una función que **solo escribe ese aviso**. Con
+`auto_cleanup=False` hay que llamar a `detach()`. Como no se hacía, quedaba una
+sesión sin soltar en cada recarga y en cada arranque fallido.
+
+El cliente tiene dos clases de sesión y cada una se suelta a su manera
+(`async_close`, en `api.py`):
+
+- **La de HA** (la entrada, con `session_factory`): `detach()`. El conector
+  sigue abierto, que es lo que toca: es de HA.
+- **La propia** (el formulario, `_new_session`): `close()`. Con `detach()` su
+  conector se quedaría abierto.
+
+Las pruebas no lo veían porque el `close()` del doble sí cerraba. Ahora
+`SesionDeHA` hace lo que HA (su `close()` no cierra y cuenta las llamadas), el
+cliente del formulario usa una sesión propia (`SesionFalsa`), y otra prueba usa
+sesiones de verdad: la propia y una con el `close()` cambiado por HA.
+
+El aviso sale **una sola vez por arranque de HA**: que no se repita al recargar
+no prueba nada si ya había salido desde el último reinicio.

@@ -190,7 +190,7 @@ async def _async_connect(hass: HomeAssistant, entry: OmadaConfigEntry) -> OmadaI
         raise ConfigEntryAuthFailed("Faltan los datos de la Open API de Omada")
 
     def session_factory() -> aiohttp.ClientSession:
-        # La sesión la cierra el cliente (al descargar).
+        # La suelta el cliente con detach() (async_close): auto_cleanup=False.
         return async_create_clientsession(
             hass,
             verify_ssl=data[CONF_VERIFY_SSL],
